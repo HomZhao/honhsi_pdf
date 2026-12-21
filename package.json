@@ -2,7 +2,7 @@
   "name": "honhsi-pdf",
   "displayName": "Honhsi PDF",
   "description": "在 VS Code 中舒适阅读 PDF：本地渲染、全屏阅读、页内书签、文档目录与一键生成目录、可自定义的纸张配色，并可跟随 VS Code 主题。",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "publisher": "honhsi",
   "license": "MIT",
   "icon": "icon.png",

@@ -63,11 +63,11 @@ Honhsi PDF 是一个完全在本地运行的 VS Code 自定义编辑器。它不
 
 ### 方式一：安装 VSIX（推荐）
 
-1. 取得项目根目录下的 `honhsi-pdf-0.0.2.vsix`。
+1. 取得项目根目录下的 `honhsi-pdf-0.0.3.vsix`。
 2. 在 VS Code 中打开扩展视图，点击右上角 `…` → **Install from VSIX…**，选择该文件；或者执行：
 
    ```powershell
-   code --install-extension .\honhsi-pdf-0.0.2.vsix
+   code --install-extension .\honhsi-pdf-0.0.3.vsix
    ```
 
 3. 安装后直接双击任意 `.pdf` 文件即可打开。如果 PDF 已经用其他编辑器打开，关闭该标签页后再打开，或右键标签页选择 **Reopen Editor With… → Honhsi PDF Reader**。
@@ -274,7 +274,7 @@ npm run typecheck        # 分别检查扩展宿主与 Webview（含严格模式
 npm test                 # Vitest：83 个单元测试（状态存储、主题映射、工具函数、链接、目录生成、多语言）
 npm run test:e2e         # Playwright 驱动本机 Edge 跑 17 组真实浏览器场景
 npm run check            # typecheck + unit tests + build
-npm run package          # 构建并生成 honhsi-pdf-0.0.2.vsix
+npm run package          # 构建并生成 honhsi-pdf-0.0.3.vsix
 ```
 
 端到端测试需要本机有 Microsoft Edge（Chromium）；也可用 `HONHSI_EDGE` 指向其他 Chromium 浏览器的可执行文件。测试脚本会在本机临时端口启动一个静态服务器，并直接加载 `dist/` 与真实 PDF 夹具，覆盖：
