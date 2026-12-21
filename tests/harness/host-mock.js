@@ -125,6 +125,7 @@
       theme: saved.theme || params.get('theme') || 'auto',
       defaultZoom: params.get('defaultZoom') === 'fit-page' ? 'fit-page' : 'fit-width',
       restoreLastPage: params.get('restore') !== '0',
+      language: saved.language || params.get('language') || 'zh-CN',
     },
     view: saved.view || {
       page: Number(params.get('page') || 1),
@@ -132,6 +133,9 @@
       zoomPercent: Number(params.get('zoomPercent') || 100),
     },
     bookmarks: Array.isArray(saved.bookmarks) ? saved.bookmarks : [],
+    generatedOutline: saved.generatedOutline || null,
+    windowFullscreen: false,
+    fullscreenEvents: [],
     uiState: undefined,
     setHostTheme: applyHostTheme,
     emit(message) {
@@ -140,7 +144,13 @@
     persist() {
       sessionStorage.setItem(
         storageKey,
-        JSON.stringify({ bookmarks: host.bookmarks, view: host.view, theme: host.settings.theme }),
+        JSON.stringify({
+          bookmarks: host.bookmarks,
+          view: host.view,
+          theme: host.settings.theme,
+          language: host.settings.language,
+          generatedOutline: host.generatedOutline,
+        }),
       );
     },
   };
@@ -195,6 +205,7 @@
             type: 'init',
             resources,
             bookmarks: host.bookmarks.map((bookmark) => ({ ...bookmark })),
+            generatedOutline: host.generatedOutline ? JSON.parse(JSON.stringify(host.generatedOutline)) : null,
             view: { ...host.view },
             settings: { ...host.settings },
           },
@@ -205,6 +216,11 @@
         host.settings.theme = message.theme;
         host.persist();
         reply({ type: 'themeChanged', theme: message.theme }, 8);
+        break;
+      case 'setLanguage':
+        host.settings.language = message.language;
+        host.persist();
+        reply({ type: 'languageChanged', language: message.language }, 8);
         break;
       case 'addBookmark': {
         const existing = host.bookmarks.find((bookmark) => bookmark.page === message.page);
@@ -250,6 +266,14 @@
       case 'saveView':
         host.view = { ...message.view };
         host.persist();
+        break;
+      case 'saveGeneratedOutline':
+        host.generatedOutline = message.outline ? JSON.parse(JSON.stringify(message.outline)) : null;
+        host.persist();
+        break;
+      case 'setWindowFullscreen':
+        host.windowFullscreen = message.active === true;
+        host.fullscreenEvents.push(host.windowFullscreen);
         break;
       case 'openFile':
         host.opened += 1;

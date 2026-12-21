@@ -220,6 +220,76 @@ describe('ReaderStateStore reading position', () => {
   });
 });
 
+describe('ReaderStateStore generated outlines', () => {
+  const outline = {
+    source: 'headings' as const,
+    entries: [
+      { title: '第一章', page: 2, children: [{ title: '小节', page: 2, children: [] }] },
+      { title: '第二章', page: 5, children: [] },
+    ],
+  };
+
+  it('saves, returns copies of, persists, and clears a generated outline', async () => {
+    const memento = new MemoryMemento();
+    const { store } = createStore(memento);
+    expect(store.getGeneratedOutline(DOC)).toBeNull();
+
+    await store.saveGeneratedOutline(DOC, outline);
+    expect(store.getGeneratedOutline(DOC)).toEqual(outline);
+    expect(memento.updates).toHaveLength(1);
+
+    const copy = store.getGeneratedOutline(DOC)!;
+    copy.entries[0]!.title = '被改掉了';
+    expect(store.getGeneratedOutline(DOC)).toEqual(outline);
+
+    const reloaded = createStore(memento).store;
+    expect(reloaded.getGeneratedOutline(DOC)).toEqual(outline);
+    expect(reloaded.getGeneratedOutline('file:///workspace/other.pdf')).toBeNull();
+
+    await reloaded.saveGeneratedOutline(DOC, null);
+    expect(reloaded.getGeneratedOutline(DOC)).toBeNull();
+    expect(createStore(memento).store.getGeneratedOutline(DOC)).toBeNull();
+  });
+
+  it('skips redundant writes for an unchanged outline', async () => {
+    const { store, memento } = createStore();
+    await store.saveGeneratedOutline(DOC, outline);
+    await store.saveGeneratedOutline(DOC, JSON.parse(JSON.stringify(outline)));
+    expect(memento.updates).toHaveLength(1);
+    await store.saveGeneratedOutline(DOC, null);
+    await store.saveGeneratedOutline(DOC, null);
+    expect(memento.updates).toHaveLength(2);
+  });
+
+  it('rejects malformed outlines and normalizes accepted ones', async () => {
+    const { store, memento } = createStore();
+    expect(await store.saveGeneratedOutline(DOC, { source: 'nope', entries: [] })).toBeNull();
+    expect(await store.saveGeneratedOutline(DOC, 'not-an-outline')).toBeNull();
+    expect(store.getGeneratedOutline(DOC)).toBeNull();
+    expect(memento.updates).toHaveLength(0);
+
+    const sanitized = await store.saveGeneratedOutline(DOC, {
+      source: 'pages',
+      entries: [
+        {
+          title: '  封面  ',
+          page: 1,
+          children: [
+            { title: '  嵌套子条目  ', page: 1, children: [] },
+            { title: '坏页', page: 0, children: [] },
+          ],
+        },
+        { title: '', page: 2, children: [] },
+      ],
+      extra: 'ignored',
+    });
+    expect(sanitized).toEqual({
+      source: 'pages',
+      entries: [{ title: '封面', page: 1, children: [{ title: '嵌套子条目', page: 1, children: [] }] }],
+    });
+  });
+});
+
 describe('ReaderStateStore persistence and recovery', () => {
   it('reloads bookmarks and views from the memento', async () => {
     const memento = new MemoryMemento();
@@ -251,6 +321,24 @@ describe('ReaderStateStore persistence and recovery', () => {
     });
     expect(store.getBookmarks('__proto__')).toEqual([]);
     expect(({} as Record<string, unknown>).x).toBeUndefined();
+  });
+
+  it('keeps valid stored outlines and drops malformed or unsafe ones', () => {
+    const memento = new MemoryMemento();
+    const stored = JSON.parse(
+      '{"outlines":{"file:///doc.pdf":{"source":"headings","entries":[{"title":"第一章","page":1,"children":[{"title":"小节","page":2,"children":[]}]},{"title":"空条目","page":null,"children":[]},{"title":"坏页","page":-1,"children":[]}]},"file:///bad.pdf":{"source":"unknown","entries":[{"title":"x","page":1,"children":[]}]},"__proto__":{"source":"headings","entries":[{"title":"原型污染","page":1,"children":[]}]}}}',
+    ) as unknown;
+    memento.data.set(ReaderStateStore.storageKey, stored);
+
+    const { store } = createStore(memento);
+    expect(store.getGeneratedOutline('file:///doc.pdf')).toEqual({
+      source: 'headings',
+      entries: [
+        { title: '第一章', page: 1, children: [{ title: '小节', page: 2, children: [] }] },
+      ],
+    });
+    expect(store.getGeneratedOutline('file:///bad.pdf')).toBeNull();
+    expect(store.getGeneratedOutline('__proto__')).toBeNull();
   });
 
   it('recovers the write queue after a transient persistence failure', async () => {

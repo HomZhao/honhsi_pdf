@@ -12,6 +12,10 @@ export type ZoomMode = (typeof ZOOM_MODES)[number];
 export const DEFAULT_ZOOM_MODES = ['fit-width', 'fit-page'] as const;
 export type DefaultZoomMode = (typeof DEFAULT_ZOOM_MODES)[number];
 
+export const LANGUAGE_IDS = ['zh-CN', 'zh-TW', 'en', 'ko', 'ja'] as const;
+export type LanguageId = (typeof LANGUAGE_IDS)[number];
+export const DEFAULT_LANGUAGE: LanguageId = 'zh-CN';
+
 export const MIN_ZOOM_PERCENT = 25;
 export const MAX_ZOOM_PERCENT = 400;
 export const MAX_TITLE_LENGTH = 80;
@@ -42,6 +46,24 @@ export interface ReaderSettings {
   theme: ThemeId;
   defaultZoom: DefaultZoomMode;
   restoreLastPage: boolean;
+  language: LanguageId;
+}
+
+/** One entry of the document table of contents (built-in or generated). */
+export interface OutlineEntry {
+  title: string;
+  /** 1-based PDF page number, or null when the entry is only a heading for its children. */
+  page: number | null;
+  children: OutlineEntry[];
+}
+
+export const OUTLINE_SOURCES = ['headings', 'bookmarks', 'pages'] as const;
+export type OutlineSource = (typeof OUTLINE_SOURCES)[number];
+
+/** A table of contents generated locally by the reader, stored per document. */
+export interface GeneratedOutline {
+  source: OutlineSource;
+  entries: OutlineEntry[];
 }
 
 export interface DocumentResources {
@@ -69,27 +91,36 @@ export function isDefaultZoomMode(value: unknown): value is DefaultZoomMode {
   return typeof value === 'string' && (DEFAULT_ZOOM_MODES as readonly string[]).includes(value);
 }
 
+export function isLanguageId(value: unknown): value is LanguageId {
+  return typeof value === 'string' && (LANGUAGE_IDS as readonly string[]).includes(value);
+}
+
 /** Messages sent from the extension host to the webview. */
 export type HostToWebviewMessage =
   | {
       type: 'init';
       resources: DocumentResources;
       bookmarks: Bookmark[];
+      generatedOutline?: GeneratedOutline | null;
       view: ReaderView;
       settings: ReaderSettings;
     }
   | { type: 'bookmarksChanged'; bookmarks: Bookmark[] }
   | { type: 'themeChanged'; theme: ThemeId }
+  | { type: 'languageChanged'; language: LanguageId }
   | { type: 'hostThemeChanged' };
 
 /** Messages sent from the webview to the extension host. */
 export type WebviewToHostMessage =
   | { type: 'ready' }
   | { type: 'setTheme'; theme: ThemeId }
+  | { type: 'setLanguage'; language: LanguageId }
   | { type: 'addBookmark'; page: number; title: string }
   | { type: 'renameBookmark'; id: string; title: string }
   | { type: 'removeBookmark'; id: string }
   | { type: 'restoreBookmark'; bookmark: Bookmark }
   | { type: 'saveView'; view: ReaderView }
+  | { type: 'saveGeneratedOutline'; outline: GeneratedOutline | null }
+  | { type: 'setWindowFullscreen'; active: boolean }
   | { type: 'openLink'; url: string }
   | { type: 'openFile' };

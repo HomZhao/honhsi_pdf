@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { getMessages } from '../shared/i18n';
 import { PdfEditorProvider } from './editorProvider';
 import { ReaderStateStore } from './stateStore';
 
@@ -25,6 +26,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // a document is opened directly (without a workspace) or from another workspace.
   const store = new ReaderStateStore(context.globalState);
   const provider = new PdfEditorProvider(context, store, log);
+  provider.syncLanguageSetting();
   context.subscriptions.push(
     vscode.window.registerCustomEditorProvider(PdfEditorProvider.viewType, provider, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -33,19 +35,20 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   const openFileCommand = vscode.commands.registerCommand('honhsiPdf.openFile', async () => {
+    const messages = getMessages(vscode.workspace.getConfiguration('honhsiPdf').get<unknown>('language'));
     const selection = await vscode.window.showOpenDialog({
-      title: '选择要阅读的 PDF',
-      openLabel: '打开阅读',
+      title: messages.host.openDialogTitle,
+      openLabel: messages.host.openDialogLabel,
       canSelectMany: false,
       defaultUri: defaultDialogFolder(),
-      filters: { 'PDF 文档': ['pdf'] },
+      filters: { [messages.host.pdfFilter]: ['pdf'] },
     });
     if (selection?.[0]) {
       try {
         await vscode.commands.executeCommand('vscode.openWith', selection[0], PdfEditorProvider.viewType);
       } catch (error) {
         log(`Open file failed: ${String(error)}`);
-        void vscode.window.showErrorMessage('Honhsi PDF：无法打开所选文件。');
+        void vscode.window.showErrorMessage(messages.host.openFileFailed);
       }
     }
   });

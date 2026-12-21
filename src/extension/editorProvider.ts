@@ -1,16 +1,26 @@
 import * as vscode from 'vscode';
 import {
+  DEFAULT_LANGUAGE,
   DEFAULT_VIEW,
   isDefaultZoomMode,
+  isLanguageId,
   isThemeId,
   isZoomMode,
   type DocumentResources,
   type HostToWebviewMessage,
+  type LanguageId,
   type ReaderSettings,
   type ReaderView,
   type ThemeId,
 } from '../shared/protocol';
+import {
+  getMessages,
+  parseStoredLanguagePreference,
+  resolveLanguagePreference,
+  type StoredLanguagePreference,
+} from '../shared/i18n';
 import { normalizeExternalLink } from '../shared/links';
+import { sanitizeGeneratedOutline } from '../shared/outline';
 import { ReaderStateStore } from './stateStore';
 import { buildWebviewHtml } from './webviewHtml';
 
@@ -18,20 +28,10 @@ export interface PdfCustomDocument extends vscode.CustomDocument {
   readonly uri: vscode.Uri;
 }
 
+const LANGUAGE_STATE_KEY = 'honhsiPdf.languagePreference';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function readSettings(): ReaderSettings {
-  const configuration = vscode.workspace.getConfiguration('honhsiPdf');
-  const themeValue = configuration.get<unknown>('theme', 'auto');
-  const zoomValue = configuration.get<unknown>('defaultZoom', 'fit-width');
-  const restoreValue = configuration.get<unknown>('restoreLastPage', true);
-  return {
-    theme: isThemeId(themeValue) ? themeValue : 'auto',
-    defaultZoom: isDefaultZoomMode(zoomValue) ? zoomValue : 'fit-width',
-    restoreLastPage: typeof restoreValue === 'boolean' ? restoreValue : true,
-  };
 }
 
 function parseView(value: unknown): ReaderView | null {
@@ -61,6 +61,95 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
     private readonly log: (message: string) => void,
   ) {}
 
+  /** Language explicitly present in settings.json (workspace/folder overrides first). */
+  private explicitConfiguredLanguage(): LanguageId | null {
+    try {
+      const inspected = vscode.workspace.getConfiguration('honhsiPdf').inspect<unknown>('language');
+      if (!inspected) {
+        return null;
+      }
+      for (const value of [
+        inspected.workspaceFolderValue,
+        inspected.workspaceValue,
+        inspected.globalValue,
+      ]) {
+        if (isLanguageId(value)) {
+          return value;
+        }
+      }
+    } catch (error) {
+      this.log(`Could not inspect honhsiPdf.language: ${String(error)}`);
+    }
+    return null;
+  }
+
+  private readStoredLanguage(): StoredLanguagePreference | null {
+    return parseStoredLanguagePreference(this.context.globalState.get<unknown>(LANGUAGE_STATE_KEY));
+  }
+
+  private async rememberLanguage(language: LanguageId, configured: LanguageId | null): Promise<void> {
+    const previous = this.readStoredLanguage();
+    if (previous && previous.language === language && previous.configured === configured) {
+      return;
+    }
+    const record: StoredLanguagePreference = { language, configured };
+    await this.context.globalState.update(LANGUAGE_STATE_KEY, record);
+  }
+
+  /**
+   * Reads settings. The language chosen in the reader is also mirrored into
+   * globalState: right after upgrading the extension VS Code can still have the old
+   * configuration schema cached for the current window, which makes writing
+   * `honhsiPdf.language` fail. The local preference keeps the switch working and
+   * survives reloads even in that window. An explicit setting edited elsewhere takes
+   * precedence as soon as its value differs from the last value we synced.
+   */
+  private readSettings(): ReaderSettings {
+    const configuration = vscode.workspace.getConfiguration('honhsiPdf');
+    const themeValue = configuration.get<unknown>('theme', 'auto');
+    const zoomValue = configuration.get<unknown>('defaultZoom', 'fit-width');
+    const restoreValue = configuration.get<unknown>('restoreLastPage', true);
+    const explicit = this.explicitConfiguredLanguage();
+    const stored = this.readStoredLanguage();
+    const resolved = resolveLanguagePreference({
+      explicit,
+      stored,
+      configuredDefault: configuration.get<unknown>('language', DEFAULT_LANGUAGE),
+    });
+    if (resolved.remembered) {
+      void this.rememberLanguage(resolved.remembered.language, resolved.remembered.configured);
+    }
+    return {
+      theme: isThemeId(themeValue) ? themeValue : 'auto',
+      defaultZoom: isDefaultZoomMode(zoomValue) ? zoomValue : 'fit-width',
+      restoreLastPage: typeof restoreValue === 'boolean' ? restoreValue : true,
+      language: resolved.language,
+    };
+  }
+
+  /**
+   * Best effort: mirror a locally remembered language back into user settings once
+   * VS Code has a schema that knows the setting (for example after a window reload).
+   */
+  syncLanguageSetting(): void {
+    const stored = this.readStoredLanguage();
+    if (!stored) {
+      return;
+    }
+    const explicit = this.explicitConfiguredLanguage();
+    if (explicit === stored.language || explicit !== stored.configured) {
+      return;
+    }
+    void vscode.workspace
+      .getConfiguration('honhsiPdf')
+      .update('language', stored.language, vscode.ConfigurationTarget.Global)
+      .then(
+        () => this.rememberLanguage(stored.language, stored.language),
+        (error: unknown) =>
+          this.log(`Could not mirror the interface language into settings: ${String(error)}`),
+      );
+  }
+
   openCustomDocument(
     uri: vscode.Uri,
     _openContext: vscode.CustomDocumentOpenContext,
@@ -89,9 +178,18 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
     webview.html = buildWebviewHtml(webview, this.context.extensionUri);
 
     const docKey = document.uri.toString();
-    let settings = readSettings();
+    let settings = this.readSettings();
     let ready = false;
     let disposed = false;
+    let hostFullscreen = false;
+    let fullscreenRequest: Promise<void> = Promise.resolve();
+    interface TemporarySetting {
+      section: string;
+      key: string;
+      previous: unknown;
+      target: vscode.ConfigurationTarget;
+    }
+    let temporarySettings: TemporarySetting[] = [];
 
     const post = (message: HostToWebviewMessage): void => {
       if (!disposed) {
@@ -132,14 +230,116 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         type: 'init',
         resources,
         bookmarks: this.store.getBookmarks(docKey),
+        generatedOutline: this.store.getGeneratedOutline(docKey),
         view,
         settings,
       });
     };
 
-    const reportFailure = async (action: string, error: unknown): Promise<void> => {
+    type HostActionKey = 'saveTheme' | 'saveLanguage' | 'openLink' | 'handleRequest';
+    const reportFailure = async (action: HostActionKey, error: unknown): Promise<void> => {
       this.log(`${action} failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
-      void vscode.window.showErrorMessage(`Honhsi PDF：${action}失败，请重试。`);
+      const host = getMessages(settings.language).host;
+      void vscode.window.showErrorMessage(host.actionFailed(host[action]));
+    };
+
+    /**
+     * Temporarily overrides a user setting while the reader is fullscreen and restores
+     * the exact previous value (or removes our override) afterwards. Used to hide the
+     * tab bar and breadcrumbs inside Zen Mode so the PDF can cover the whole display.
+     */
+    const setTemporarySetting = async (
+      section: string,
+      key: string,
+      value: unknown,
+    ): Promise<void> => {
+      try {
+        const configuration = vscode.workspace.getConfiguration(section, document.uri);
+        if (configuration.get<unknown>(key) === value) {
+          return;
+        }
+        const inspected = configuration.inspect<unknown>(key);
+        if (!inspected) {
+          return;
+        }
+        let target = vscode.ConfigurationTarget.Global;
+        let previous: unknown;
+        if (inspected.workspaceFolderValue !== undefined) {
+          target = vscode.ConfigurationTarget.WorkspaceFolder;
+          previous = inspected.workspaceFolderValue;
+        } else if (inspected.workspaceValue !== undefined) {
+          target = vscode.ConfigurationTarget.Workspace;
+          previous = inspected.workspaceValue;
+        } else if (inspected.globalValue !== undefined) {
+          target = vscode.ConfigurationTarget.Global;
+          previous = inspected.globalValue;
+        }
+        await configuration.update(key, value, target);
+        temporarySettings.push({ section, key, previous, target });
+      } catch (error) {
+        this.log(`Could not adjust ${section}.${key} for fullscreen: ${String(error)}`);
+      }
+    };
+
+    const restoreTemporarySettings = async (): Promise<void> => {
+      const entries = temporarySettings;
+      temporarySettings = [];
+      for (const entry of [...entries].reverse()) {
+        try {
+          await vscode.workspace
+            .getConfiguration(entry.section, document.uri)
+            .update(entry.key, entry.previous, entry.target);
+        } catch (error) {
+          this.log(`Could not restore ${entry.section}.${entry.key}: ${String(error)}`);
+        }
+      }
+    };
+
+    /**
+     * VS Code blocks requestFullscreen() inside sandboxed webviews. Zen Mode hides all of
+     * the workbench chrome and switches the window to full screen by default, which is
+     * what makes the reader cover the whole display. Requests are queued so rapid toggles
+     * cannot interleave two workbench commands.
+     */
+    const applyHostFullscreen = (active: boolean): Promise<void> => {
+      fullscreenRequest = fullscreenRequest
+        .catch(() => undefined)
+        .then(async () => {
+          if (disposed || active === hostFullscreen) {
+            return;
+          }
+          try {
+            await vscode.commands.executeCommand('workbench.action.toggleZenMode');
+            if (active) {
+              // Zen Mode centers the editor by default; turn that off so the reader
+              // stretches edge to edge. Exiting Zen restores the previous layout state.
+              const centerLayout = vscode.workspace
+                .getConfiguration('zenMode')
+                .get<boolean>('centerLayout', true);
+              if (centerLayout) {
+                await vscode.commands
+                  .executeCommand('workbench.action.toggleCenteredLayout')
+                  .then(undefined, (error: unknown) =>
+                    this.log(`Could not leave centered layout for fullscreen: ${String(error)}`),
+                  );
+              }
+              await setTemporarySetting('zenMode', 'showTabs', 'none');
+              await setTemporarySetting('breadcrumbs', 'enabled', false);
+            } else {
+              await restoreTemporarySettings();
+            }
+            hostFullscreen = active;
+          } catch (error) {
+            this.log(`Zen Mode command failed: ${String(error)}`);
+            try {
+              await vscode.commands.executeCommand('workbench.action.toggleFullScreen');
+              hostFullscreen = active;
+            } catch (fallbackError) {
+              this.log(`Full screen command failed: ${String(fallbackError)}`);
+            }
+          }
+        });
+      return fullscreenRequest;
     };
 
     const handleMessage = async (raw: unknown): Promise<void> => {
@@ -163,10 +363,41 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
               .getConfiguration('honhsiPdf')
               .update('theme', requested, vscode.ConfigurationTarget.Global);
           } catch (error) {
-            settings = readSettings();
-            await reportFailure('保存文档主题', error);
+            settings = this.readSettings();
+            await reportFailure('saveTheme', error);
             post({ type: 'themeChanged', theme: settings.theme });
           }
+          break;
+        }
+        case 'setLanguage': {
+          if (!isLanguageId(raw.language)) {
+            return;
+          }
+          const requested = raw.language;
+          settings = { ...settings, language: requested };
+          // Remember the choice locally first. This always succeeds, even when VS Code
+          // still caches the previous manifest and cannot write `honhsiPdf.language`.
+          await this.rememberLanguage(requested, this.explicitConfiguredLanguage());
+          try {
+            await vscode.workspace
+              .getConfiguration('honhsiPdf')
+              .update('language', requested, vscode.ConfigurationTarget.Global);
+            await this.rememberLanguage(requested, requested);
+          } catch (error) {
+            this.log(
+              `Could not save honhsiPdf.language to user settings; keeping the local language preference: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+            await this.rememberLanguage(requested, this.explicitConfiguredLanguage());
+          }
+          break;
+        }
+        case 'setWindowFullscreen': {
+          if (!ready || typeof raw.active !== 'boolean') {
+            return;
+          }
+          await applyHostFullscreen(raw.active);
           break;
         }
         case 'addBookmark': {
@@ -214,6 +445,22 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
           }
           break;
         }
+        case 'saveGeneratedOutline': {
+          if (!ready) {
+            return;
+          }
+          if (raw.outline !== null && raw.outline !== undefined) {
+            const outline = sanitizeGeneratedOutline(raw.outline);
+            if (!outline) {
+              this.log('Ignored a malformed generated outline');
+              return;
+            }
+            await this.store.saveGeneratedOutline(docKey, outline);
+          } else {
+            await this.store.saveGeneratedOutline(docKey, null);
+          }
+          break;
+        }
         case 'openLink': {
           if (!ready) {
             return;
@@ -226,10 +473,10 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
           try {
             const opened = await vscode.env.openExternal(vscode.Uri.parse(url, true));
             if (!opened) {
-              void vscode.window.showWarningMessage('Honhsi PDF：无法在外部应用中打开这个链接。');
+              void vscode.window.showWarningMessage(getMessages(settings.language).host.openLinkWarning);
             }
           } catch (error) {
-            await reportFailure('打开链接', error);
+            await reportFailure('openLink', error);
           }
           break;
         }
@@ -244,9 +491,9 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
 
     const messageSubscription = webview.onDidReceiveMessage((raw: unknown) => {
       void handleMessage(raw).catch(async (error: unknown) => {
-        await reportFailure('处理阅读器请求', error);
+        await reportFailure('handleRequest', error);
         if (ready) {
-          post({ type: 'themeChanged', theme: readSettings().theme });
+          post({ type: 'themeChanged', theme: this.readSettings().theme });
           postBookmarks();
         }
       });
@@ -257,9 +504,13 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         return;
       }
       const previousTheme: ThemeId = settings.theme;
-      settings = readSettings();
+      const previousLanguage: LanguageId = settings.language;
+      settings = this.readSettings();
       if (ready && settings.theme !== previousTheme) {
         post({ type: 'themeChanged', theme: settings.theme });
+      }
+      if (ready && settings.language !== previousLanguage) {
+        post({ type: 'languageChanged', language: settings.language });
       }
     });
 
@@ -271,6 +522,15 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
 
     const disposeSubscription = webviewPanel.onDidDispose(() => {
       disposed = true;
+      if (hostFullscreen) {
+        hostFullscreen = false;
+        void Promise.resolve(vscode.commands.executeCommand('workbench.action.toggleZenMode'))
+          .then(
+            () => restoreTemporarySettings(),
+            (error: unknown) =>
+              this.log(`Could not leave Zen Mode while closing the reader: ${String(error)}`),
+          );
+      }
       messageSubscription.dispose();
       configurationSubscription.dispose();
       colorThemeSubscription.dispose();

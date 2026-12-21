@@ -998,6 +998,8 @@ test('PDF links: annotate safe targets, align hotspots and follow zoom', async (
       href: node.getAttribute('href'),
       target: node.getAttribute('target'),
       rel: node.getAttribute('rel'),
+      role: node.getAttribute('role'),
+      tabIndex: node.tabIndex,
     })),
   );
   assert.equal(links.length, 5, JSON.stringify(links));
@@ -1007,11 +1009,15 @@ test('PDF links: annotate safe targets, align hotspots and follow zoom', async (
     ['https://example.com/honhsi?from=pdf&x=1', 'mailto:reader@example.com'].sort(),
   );
   for (const link of external) {
-    assert.equal(link.target, '_blank');
-    assert.ok(link.rel?.includes('noopener'));
     assert.ok(link.label?.includes(link.url ?? ''));
-    assert.equal(link.href, link.url);
+    // VS Code opens real anchors by itself; a navigable href here would open the URL
+    // a second time in addition to the host's openLink message.
+    assert.equal(link.href, null);
+    assert.equal(link.target, null);
+    assert.equal(link.rel, null);
   }
+  assert.ok(links.every((link) => link.href === null), 'link hotspots must not be navigable anchors');
+  assert.ok(links.every((link) => link.role === 'link' && link.tabIndex === 0));
   assert.deepEqual(
     links
       .filter((link) => link.type === 'internal')
@@ -1025,7 +1031,7 @@ test('PDF links: annotate safe targets, align hotspots and follow zoom', async (
   );
   assert.ok(links.every((link) => typeof link.label === 'string' && link.label.length > 0));
   // Unsafe or dangling annotations never become anchors.
-  assert.ok(!links.some((link) => /^javascript:|^file:|missing-destination/i.test(link.href ?? '')));
+  assert.ok(!links.some((link) => /^javascript:|^file:|missing-destination/i.test(link.url ?? '')));
   assert.equal(await page.locator('.pdf-page[data-page="1"] a.pdf-link').count(), 5);
 
   const geometry = await page.evaluate(() => {
@@ -1103,6 +1109,10 @@ test('PDF links: annotate safe targets, align hotspots and follow zoom', async (
 test('PDF links: external links go through the host and keep the reader in place', async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+  let popups = 0;
+  context.on('page', () => {
+    popups += 1;
+  });
   const readerUrlBefore = page.url();
 
   await page.locator('a.pdf-link[data-link-type="external"][data-link-url^="https://"]').click();
@@ -1111,6 +1121,7 @@ test('PDF links: external links go through the host and keep the reader in place
     'https://example.com/honhsi?from=pdf&x=1',
   ]);
   assert.equal(page.url(), readerUrlBefore);
+  assert.equal(popups, 0, 'external links must not open a browser tab from inside the webview');
   assert.equal(await page.getAttribute('#app', 'data-current-page'), '1');
   assert.equal(await page.getAttribute('#app', 'data-ready'), 'true');
 
@@ -1125,6 +1136,7 @@ test('PDF links: external links go through the host and keep the reader in place
     'mailto:reader@example.com',
   ]);
   assert.equal(page.url(), readerUrlBefore);
+  assert.equal(popups, 0, 'keyboard activation must not open a browser tab from inside the webview');
 
   // Clicking where the unsafe annotations sit must not trigger the host.
   const unsafePoint = await page.evaluate(() => {
@@ -1191,6 +1203,322 @@ test('PDF links: internal destinations and named actions move within the documen
   assert.equal(await page.getAttribute('#app', 'data-total-pages'), '4');
   // Pages without link annotations do not get an empty link layer.
   assert.equal(await page.locator('.pdf-page[data-page="4"] .linkLayer').count(), 0);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 14 · Fullscreen reading mode
+// ---------------------------------------------------------------------------
+
+test('fullscreen mode hides reader chrome, keeps the reading position, and restores on exit', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+  await page.click('#next-page');
+  await waitForCurrentPage(page, 2);
+  await waitForReady(page, 2);
+  assert.equal(await page.getAttribute('#fullscreen-btn', 'aria-pressed'), 'false');
+  assert.equal(await page.locator('#fullscreen-exit').isVisible(), false);
+
+  const before = await page.evaluate(() => {
+    const viewer = document.querySelector('#viewer').getBoundingClientRect();
+    const pageEl = document.querySelector('.pdf-page[data-page="2"]').getBoundingClientRect();
+    return { viewerWidth: viewer.width, viewerHeight: viewer.height, pageWidth: pageEl.width };
+  });
+
+  await page.click('#fullscreen-btn');
+  await page.waitForSelector('#app[data-fullscreen="true"]');
+  await waitForHost(page, () => window.__host.windowFullscreen === true);
+  assert.equal(await page.getAttribute('#fullscreen-btn', 'aria-pressed'), 'true');
+  assert.match(await page.getAttribute('#fullscreen-btn', 'aria-label'), /退出全屏/);
+  assert.equal(await page.locator('.topbar').isVisible(), false);
+  assert.equal(await page.locator('#sidebar').isVisible(), false);
+  assert.equal(await page.locator('#fullscreen-exit').isVisible(), true);
+  await waitForToast(page, '已进入全屏');
+  const during = await page.evaluate(() => {
+    const viewer = document.querySelector('#viewer').getBoundingClientRect();
+    return { left: viewer.left, top: viewer.top, width: viewer.width, height: viewer.height, innerWidth, innerHeight };
+  });
+  assert.equal(Math.round(during.left), 0);
+  assert.equal(Math.round(during.top), 0);
+  assert.equal(Math.round(during.width), during.innerWidth);
+  assert.ok(Math.abs(during.height - during.innerHeight) <= 1, JSON.stringify(during));
+  assert.ok(
+    during.width > before.viewerWidth + 100,
+    `viewer should grow in fullscreen: ${JSON.stringify({ before, during })}`,
+  );
+
+  // Fit-width re-layouts to the wider viewport, and the reading position survives it.
+  await page.waitForFunction(
+    (previous) => {
+      const pageEl = document.querySelector('.pdf-page[data-page="2"]');
+      const canvas = pageEl?.querySelector('canvas');
+      return Boolean(
+        canvas &&
+          pageEl.dataset.rendered === 'true' &&
+          pageEl.getBoundingClientRect().width > previous + 20,
+      );
+    },
+    before.pageWidth,
+    { timeout: 8000 },
+  );
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '2');
+  assert.equal(await page.getAttribute('#app', 'data-zoom-mode'), 'fit-width');
+  assert.equal(await page.locator('#fullscreen-btn').isVisible(), false);
+  assert.equal(await page.locator('#fullscreen-exit').isVisible(), true);
+
+  // Esc leaves fullscreen, restores the chrome and keeps reading the same page.
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#app[data-fullscreen="false"]');
+  await waitForHost(page, () => window.__host.windowFullscreen === false);
+  assert.equal(await page.locator('.topbar').isVisible(), true);
+  assert.equal(await page.locator('#sidebar').isVisible(), true);
+  assert.equal(await page.locator('#fullscreen-exit').isVisible(), false);
+  assert.equal(await page.getAttribute('#fullscreen-btn', 'aria-pressed'), 'false');
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '2');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'fullscreen-btn');
+  await waitForReady(page, 2);
+
+  // The F key and the floating exit button also toggle the mode.
+  await page.keyboard.press('f');
+  await page.waitForSelector('#app[data-fullscreen="true"]');
+  await waitForHost(page, () => window.__host.windowFullscreen === true);
+  await page.click('#fullscreen-exit');
+  await page.waitForSelector('#app[data-fullscreen="false"]');
+  await waitForHost(page, () => window.__host.windowFullscreen === false);
+  assert.equal(await page.locator('#sidebar').isVisible(), true);
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '2');
+  assert.deepEqual(await page.evaluate(() => window.__host.fullscreenEvents), [true, false, true, false]);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 15 · One-click outline generation
+// ---------------------------------------------------------------------------
+
+test('one-click outline generation builds a clickable TOC from headings and persists it', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+  await page.click('#tab-outline');
+  await page.waitForFunction(() => document.querySelectorAll('.outline-link').length === 6, null, {
+    timeout: 8000,
+  });
+  assert.equal(await page.isDisabled('#generate-outline-btn'), false);
+  assert.equal((await page.locator('#generate-outline-label').textContent())?.trim(), '一键生成目录');
+  assert.equal(await page.locator('#clear-outline-btn').isVisible(), false);
+  assert.equal(await page.locator('.outline-summary').textContent(), '文档目录 · 6 个条目');
+
+  await page.click('#generate-outline-btn');
+  await page.waitForSelector('.outline-summary-generated', { timeout: 15000 });
+  assert.equal(await page.locator('.outline-summary').textContent(), '智能生成目录 · 5 个条目 · 按标题识别');
+  assert.equal(await page.locator('.outline-tree-generated .outline-link').count(), 5);
+  assert.equal(await page.locator('.outline-tree-generated .outline-children').count(), 0);
+  assert.deepEqual(await page.locator('.outline-tree-generated .outline-title').allTextContents(), [
+    '把重要的页面，留在手边。',
+    '阅读，是一处随身携带的安静。',
+    '色彩，是阅读的温度。',
+    '专注，是把页面还给文字。',
+    '你的下一份 PDF，从这里开始。',
+  ]);
+  assert.deepEqual(
+    await page
+      .locator('.outline-tree-generated .outline-link')
+      .evaluateAll((nodes) => nodes.map((node) => node.dataset.outlinePage)),
+    ['1', '2', '3', '4', '5'],
+  );
+  assert.equal((await page.locator('#generate-outline-label').textContent())?.trim(), '重新生成目录');
+  assert.equal((await page.locator('#clear-outline-btn').textContent())?.trim(), '恢复内置目录');
+  assert.equal(await page.locator('#clear-outline-btn').isVisible(), true);
+  assert.equal(await page.locator('#outline-progress').isVisible(), false);
+  await waitForHost(
+    page,
+    () =>
+      window.__host.generatedOutline?.source === 'headings' &&
+      window.__host.generatedOutline.entries.length === 5,
+  );
+  await waitForToast(page, '已生成目录 · 5 个条目');
+
+  // Generated entries navigate like built-in ones.
+  await page.locator('.outline-tree-generated .outline-link').nth(4).click();
+  await waitForCurrentPage(page, 5);
+  await waitForReady(page, 5);
+
+  // The generated outline survives a reload and is not silently regenerated.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await waitForReady(page);
+  await page.click('#tab-outline');
+  await page.waitForSelector('.outline-summary-generated', { timeout: 8000 });
+  assert.equal(await page.locator('.outline-tree-generated .outline-link').count(), 5);
+  assert.equal((await page.locator('#generate-outline-label').textContent())?.trim(), '重新生成目录');
+  assert.equal(
+    await page.locator('.outline-summary').textContent(),
+    '智能生成目录 · 5 个条目 · 按标题识别',
+  );
+
+  // Clearing returns to the PDF's own outline and is persisted too.
+  await page.click('#clear-outline-btn');
+  await page.waitForFunction(
+    () => document.querySelector('.outline-summary')?.textContent === '文档目录 · 6 个条目',
+  );
+  assert.equal(await page.locator('.outline-tree-generated').count(), 0);
+  assert.equal(await page.locator('.outline-link').count(), 6);
+  assert.equal((await page.locator('#generate-outline-label').textContent())?.trim(), '一键生成目录');
+  assert.equal(await page.locator('#clear-outline-btn').isVisible(), false);
+  await waitForHost(page, () => window.__host.generatedOutline === null);
+  await waitForToast(page, '恢复内置目录');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('outline generation reports documents without usable text and leaves their state alone', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'plain.pdf', kind: 'light' });
+  await page.click('#tab-outline');
+  await page.waitForFunction(
+    () => document.querySelector('#outline-panel .empty-title')?.textContent === '没有内置目录',
+    null,
+    { timeout: 8000 },
+  );
+  assert.equal(await page.isDisabled('#generate-outline-btn'), false);
+  assert.ok((await page.locator('#outline-panel .empty-text').textContent()).includes('一键生成目录'));
+
+  await page.click('#generate-outline-btn');
+  await waitForToast(page, '未识别到可生成目录的文字');
+  await page.waitForFunction(() => document.querySelector('#generate-outline-btn')?.disabled === false);
+  assert.equal((await page.locator('#generate-outline-label').textContent())?.trim(), '一键生成目录');
+  assert.equal(await page.locator('#outline-progress').isVisible(), false);
+  assert.equal(await page.locator('.outline-summary-generated').count(), 0);
+  assert.equal(await page.locator('#outline-panel .empty-title').textContent(), '没有内置目录');
+  assert.equal(await page.evaluate(() => window.__host.generatedOutline), null);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 17 · Interface languages
+// ---------------------------------------------------------------------------
+
+test('language picker translates the reader into all five languages and persists', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+  assert.equal(await page.getAttribute('#app', 'data-language'), 'zh-CN');
+  assert.equal(await page.getAttribute('#language-btn', 'aria-label'), '更改界面语言，当前：简体中文');
+
+  await page.click('#language-btn');
+  await page.waitForSelector('#language-menu:not([hidden])');
+  assert.deepEqual(await page.locator('.language-option-name').allTextContents(), [
+    '简体中文',
+    '繁體中文',
+    'English',
+    '한국어',
+    '日本語',
+  ]);
+  assert.deepEqual(
+    await page.locator('.language-option').evaluateAll((nodes) => nodes.map((node) => node.dataset.languageId)),
+    ['zh-CN', 'zh-TW', 'en', 'ko', 'ja'],
+  );
+  assert.equal(await page.getAttribute('.language-option[data-language-id="zh-CN"]', 'aria-checked'), 'true');
+
+  await page.click('.language-option[data-language-id="en"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'en');
+  await page.waitForSelector('#language-menu', { state: 'hidden' });
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), 'Bookmarks');
+  assert.equal((await page.locator('#tab-outline').innerText()).trim(), 'Contents');
+  assert.equal((await page.locator('#zoom-label').textContent()).trim(), 'Fit width');
+  assert.equal((await page.locator('#theme-label').textContent()).trim(), 'Follow VS Code');
+  assert.equal(await page.getAttribute('#fullscreen-btn', 'aria-label'), 'Enter fullscreen (F)');
+  assert.equal(await page.getAttribute('#sidebar-toggle', 'aria-label'), 'Collapse sidebar');
+  assert.equal(await page.getAttribute('#page-input', 'aria-label'), 'Current page, 5 pages in total');
+  assert.equal(await page.locator('#bookmarks-panel .empty-title').textContent(), 'No bookmarks yet');
+  assert.ok((await page.locator('#bookmarks-panel .empty-text').textContent()).includes('press B'));
+  assert.ok((await page.locator('.sidebar-footer').textContent()).includes('stay on this device'));
+  assert.ok((await page.locator('#add-bookmark-btn').innerText()).includes('Bookmark this page'));
+  assert.equal(await page.title(), '阅读示例.pdf · Honhsi PDF');
+  assert.equal(await page.evaluate(() => document.documentElement.lang), 'en');
+  assert.equal(await page.evaluate(() => document.querySelector('#app').dataset.sidebarTab), 'bookmarks');
+  await waitForHost(page, () => window.__host.settings.language === 'en');
+  await waitForToast(page, 'Interface language switched to English');
+
+  // Popover menus use the new language too.
+  await page.click('#theme-btn');
+  await page.waitForSelector('#theme-menu:not([hidden])');
+  assert.ok((await page.locator('.theme-option[data-theme-id="paper"] .theme-name').innerText()).includes('Paper'));
+  assert.equal(
+    (await page.locator('#theme-menu .popover-heading').innerText()).replace(/\s+/g, ' ').trim(),
+    'Document theme Paper and ink',
+  );
+  await page.keyboard.press('Escape');
+  await page.click('#zoom-menu-btn');
+  await page.waitForSelector('#zoom-menu:not([hidden])');
+  assert.deepEqual(await page.locator('.zoom-option-label').allTextContents(), ['Fit width', 'Fit page']);
+  assert.ok((await page.locator('.zoom-menu .popover-hint').textContent()).includes('Hold Ctrl'));
+  await page.keyboard.press('Escape');
+
+  await page.click('#tab-outline');
+  await page.waitForFunction(() => document.querySelectorAll('.outline-link').length === 6);
+  assert.equal(await page.locator('.outline-summary').textContent(), 'Document outline · 6 entries');
+  assert.equal((await page.locator('#generate-outline-label').textContent()).trim(), 'Generate contents');
+  await page.click('#generate-outline-btn');
+  await page.waitForSelector('.outline-summary-generated');
+  assert.equal(
+    await page.locator('.outline-summary').textContent(),
+    'Generated contents · 5 entries · from heading sizes',
+  );
+  await waitForToast(page, 'Contents generated · 5 entries');
+
+  // The choice is persisted by the host and restored on reload.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await waitForReady(page);
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'en');
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), 'Bookmarks');
+  assert.equal(await page.getAttribute('#fullscreen-btn', 'aria-label'), 'Enter fullscreen (F)');
+  await page.click('#tab-outline');
+  await page.waitForSelector('.outline-summary-generated');
+  assert.equal(
+    await page.locator('.outline-summary').textContent(),
+    'Generated contents · 5 entries · from heading sizes',
+  );
+
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="ja"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'ja');
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), 'ブックマーク');
+  assert.equal((await page.locator('#tab-outline').innerText()).trim(), '目次');
+  assert.equal((await page.locator('#zoom-label').textContent()).trim(), '幅に合わせる');
+  assert.equal((await page.locator('#theme-label').textContent()).trim(), 'VS Code に合わせる');
+  assert.equal(await page.getAttribute('#fullscreen-btn', 'aria-label'), '全画面表示 (F)');
+  assert.equal(await page.locator('.outline-summary').textContent(), '自動生成の目次 · 5 項目 · 見出しから認識');
+  assert.equal((await page.locator('#generate-outline-label').textContent()).trim(), '目次を再生成');
+  assert.equal((await page.locator('#clear-outline-btn').textContent()).trim(), '組み込み目次に戻す');
+
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="ko"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'ko');
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), '책갈피');
+  assert.equal((await page.locator('#tab-outline').innerText()).trim(), '목차');
+  assert.equal((await page.locator('#zoom-label').textContent()).trim(), '너비에 맞추기');
+  assert.equal((await page.locator('#theme-label').textContent()).trim(), 'VS Code 따르기');
+  assert.equal(await page.locator('.outline-summary').textContent(), '스마트 생성 목차 · 5개 항목 · 제목 기준 인식');
+  assert.equal((await page.locator('#generate-outline-label').textContent()).trim(), '목차 다시 생성');
+
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="zh-TW"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'zh-TW');
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), '書籤');
+  assert.equal((await page.locator('#tab-outline').innerText()).trim(), '目錄');
+  assert.equal((await page.locator('#zoom-label').textContent()).trim(), '適合寬度');
+  assert.equal((await page.locator('#theme-label').textContent()).trim(), '跟隨 VS Code');
+  assert.equal(await page.locator('.outline-summary').textContent(), '智慧產生目錄 · 5 個項目 · 依標題辨識');
+  assert.equal((await page.locator('#clear-outline-btn').textContent()).trim(), '還原內建目錄');
+
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="zh-CN"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'zh-CN');
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), '书签');
+  assert.equal((await page.locator('#zoom-label').textContent()).trim(), '适合宽度');
+  assert.equal(await page.locator('.outline-summary').textContent(), '智能生成目录 · 5 个条目 · 按标题识别');
+  assert.equal((await page.locator('#clear-outline-btn').textContent()).trim(), '恢复内置目录');
   assert.deepEqual(errors, []);
   await context.close();
 });

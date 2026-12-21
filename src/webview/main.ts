@@ -1,14 +1,20 @@
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
+  DEFAULT_LANGUAGE,
   DEFAULT_VIEW,
+  LANGUAGE_IDS,
   MAX_TITLE_LENGTH,
   MAX_ZOOM_PERCENT,
   MIN_ZOOM_PERCENT,
+  isLanguageId,
   isThemeId,
   isZoomMode,
   type Bookmark,
   type DocumentResources,
+  type GeneratedOutline,
   type HostToWebviewMessage,
+  type LanguageId,
+  type OutlineEntry,
   type ReaderSettings,
   type ReaderView,
   type ThemeId,
@@ -20,25 +26,35 @@ import {
   normalizeExternalLink,
   resolveNamedActionPage,
 } from '../shared/links';
+import {
+  countOutlineEntries,
+  detectOutline,
+  sanitizeGeneratedOutline,
+  type OutlinePageText,
+} from '../shared/outline';
+import {
+  LANGUAGE_NATIVE_NAMES,
+  formatLocalizedBookmarkDate,
+  getMessages,
+  localizedZoomLabel,
+  type Messages,
+} from '../shared/i18n';
 import { byId, el, makeIconButton } from './dom';
 import { icon } from './icons';
 import {
   clampNumber,
   clampPageValue,
   deriveTitleFromTextItems,
-  formatBookmarkDate,
   formatZoomPercent,
   nextZoomPercent,
   roundZoom,
   truncateTitle,
-  zoomModeLabel,
   type PdfTextItemLike,
 } from './readerUtils';
 import {
   THEME_DEFINITIONS,
   applyPaletteToImageData,
   cssRgb,
-  getThemeDefinition,
   getViewerColors,
   resolveTheme,
   resolveThemePrimaryColor,
@@ -73,7 +89,7 @@ const PDF_LINK_ANNOTATION = 2;
 
 type PageStatus = 'idle' | 'queued' | 'rendering' | 'rendered' | 'error';
 type SidebarTab = 'bookmarks' | 'outline';
-type PopoverKind = 'theme' | 'zoom';
+type PopoverKind = 'theme' | 'zoom' | 'language';
 
 interface PageDimensions {
   width: number;
@@ -101,12 +117,6 @@ interface PageView {
   canvas: HTMLCanvasElement | null;
   textLayer: HTMLDivElement | null;
   linkLayer: HTMLDivElement | null;
-}
-
-interface OutlineEntry {
-  title: string;
-  page: number | null;
-  children: OutlineEntry[];
 }
 
 interface OutlineState {
@@ -150,6 +160,11 @@ interface DomRefs {
   themeBtn: HTMLButtonElement;
   themeDot: HTMLSpanElement;
   themeLabel: HTMLSpanElement;
+  languageBtn: HTMLButtonElement;
+  languageMenu: HTMLDivElement;
+  languageOptions: HTMLDivElement;
+  fullscreenBtn: HTMLButtonElement;
+  fullscreenExit: HTMLButtonElement;
   sidebar: HTMLElement;
   scrim: HTMLButtonElement;
   tabs: HTMLButtonElement[];
@@ -160,6 +175,11 @@ interface DomRefs {
   outlinePanel: HTMLElement;
   addBookmarkBtn: HTMLButtonElement;
   bookmarksList: HTMLDivElement;
+  generateOutlineBtn: HTMLButtonElement;
+  generateOutlineLabel: HTMLSpanElement;
+  clearOutlineBtn: HTMLButtonElement;
+  outlineProgress: HTMLDivElement;
+  outlineProgressLabel: HTMLSpanElement;
   outlineList: HTMLDivElement;
   viewer: HTMLDivElement;
   pages: HTMLDivElement;
@@ -235,23 +255,24 @@ function buildShellMarkup(logoUri: string): string {
           <span class="doc-kind">PDF</span>
         </div>
       </div>
+      <button id="language-btn" type="button" class="icon-btn language-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="language-menu" aria-label="更改界面语言" title="更改界面语言">${icon('globe', 18)}</button>
     </div>
-    <div class="topbar-center" role="toolbar" aria-label="阅读控制">
-      <div class="control-group page-nav" role="group" aria-label="翻页">
-        <button id="prev-page" type="button" class="icon-btn sm" aria-label="上一页" title="上一页 (Alt + ←)" disabled>${icon('chevronLeft', 17)}</button>
+    <div class="topbar-center" role="toolbar" aria-label="阅读控制" data-i18n-aria-label="readingControls">
+      <div class="control-group page-nav" role="group" aria-label="翻页" data-i18n-aria-label="pageNav">
+        <button id="prev-page" type="button" class="icon-btn sm" aria-label="上一页" data-i18n-aria-label="prevPage" title="上一页 (Alt + ←)" data-i18n-title="prevPageTitle" disabled>${icon('chevronLeft', 17)}</button>
         <label class="page-field" for="page-input">
-          <span class="sr-only">当前页</span>
+          <span class="sr-only" data-i18n="currentPage">当前页</span>
           <input id="page-input" type="text" inputmode="numeric" maxlength="7" autocomplete="off" spellcheck="false" value="1" aria-label="当前页" disabled>
         </label>
         <span id="page-total" class="page-total" aria-hidden="true">/ 1</span>
-        <button id="next-page" type="button" class="icon-btn sm" aria-label="下一页" title="下一页 (Alt + →)" disabled>${icon('chevronRight', 17)}</button>
+        <button id="next-page" type="button" class="icon-btn sm" aria-label="下一页" data-i18n-aria-label="nextPage" title="下一页 (Alt + →)" data-i18n-title="nextPageTitle" disabled>${icon('chevronRight', 17)}</button>
       </div>
-      <div class="control-group zoom-group" role="group" aria-label="缩放">
-        <button id="zoom-out" type="button" class="icon-btn sm" aria-label="缩小" title="缩小" disabled>${icon('minus', 16)}</button>
+      <div class="control-group zoom-group" role="group" aria-label="缩放" data-i18n-aria-label="zoomControls">
+        <button id="zoom-out" type="button" class="icon-btn sm" aria-label="缩小" data-i18n-aria-label="zoomOut" title="缩小" data-i18n-title="zoomOut" disabled>${icon('minus', 16)}</button>
         <button id="zoom-menu-btn" type="button" class="text-btn zoom-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="zoom-menu" aria-label="缩放方式" title="缩放方式" disabled>
           <span id="zoom-label">适合宽度</span>${icon('chevronDown', 13)}
         </button>
-        <button id="zoom-in" type="button" class="icon-btn sm" aria-label="放大" title="放大" disabled>${icon('plus', 16)}</button>
+        <button id="zoom-in" type="button" class="icon-btn sm" aria-label="放大" data-i18n-aria-label="zoomIn" title="放大" data-i18n-title="zoomIn" disabled>${icon('plus', 16)}</button>
       </div>
     </div>
     <div class="topbar-right">
@@ -261,16 +282,17 @@ function buildShellMarkup(logoUri: string): string {
         <span id="theme-label" class="theme-btn-label">跟随 VS Code</span>
         ${icon('chevronDown', 13)}
       </button>
+      <button id="fullscreen-btn" type="button" class="icon-btn fullscreen-btn" aria-label="进入全屏 (F)" aria-pressed="false" title="进入全屏 (F)">${icon('maximize', 18)}</button>
     </div>
   </header>
   <div class="workspace">
-    <aside id="sidebar" class="sidebar" aria-label="阅读导航">
-      <div class="sidebar-tabs" role="tablist" aria-label="导航类型">
+    <aside id="sidebar" class="sidebar" aria-label="阅读导航" data-i18n-aria-label="readingNav">
+      <div class="sidebar-tabs" role="tablist" aria-label="导航类型" data-i18n-aria-label="navType">
         <button id="tab-bookmarks" type="button" role="tab" class="sidebar-tab" aria-selected="true" aria-controls="bookmarks-panel" tabindex="0">
-          ${icon('bookmark', 15)}<span>书签</span><span id="bookmark-count" class="tab-count" hidden>0</span>
+          ${icon('bookmark', 15)}<span data-i18n="tabBookmarks">书签</span><span id="bookmark-count" class="tab-count" hidden>0</span>
         </button>
         <button id="tab-outline" type="button" role="tab" class="sidebar-tab" aria-selected="false" aria-controls="outline-panel" tabindex="-1">
-          ${icon('list', 16)}<span>目录</span>
+          ${icon('list', 16)}<span data-i18n="tabOutline">目录</span>
         </button>
       </div>
       <div class="sidebar-body">
@@ -279,24 +301,37 @@ function buildShellMarkup(logoUri: string): string {
           <div id="bookmarks-list" class="bookmarks-list"></div>
         </section>
         <section id="outline-panel" class="sidebar-panel" role="tabpanel" aria-labelledby="tab-outline" hidden>
+          <div class="outline-actions">
+            <button id="generate-outline-btn" type="button" class="outline-generate-btn" title="自动识别文档中的标题，一键生成可点击跳转的目录" disabled>${icon('sparkles', 15)}<span id="generate-outline-label">一键生成目录</span></button>
+            <button id="clear-outline-btn" type="button" class="outline-clear-btn" title="清除生成的目录" hidden>清除目录</button>
+          </div>
+          <div id="outline-progress" class="outline-progress" role="status" aria-live="polite" hidden>
+            <span class="outline-progress-spinner" aria-hidden="true"></span>
+            <span id="outline-progress-label" class="outline-progress-label">正在生成目录…</span>
+          </div>
           <div id="outline-list" class="outline-list"></div>
         </section>
       </div>
-      <footer class="sidebar-footer"><span class="save-dot" aria-hidden="true"></span><span>书签与阅读进度仅保存在本机</span></footer>
+      <footer class="sidebar-footer"><span class="save-dot" aria-hidden="true"></span><span data-i18n="footerPrivacy">书签与阅读进度仅保存在本机</span></footer>
     </aside>
-    <button id="sidebar-scrim" type="button" class="sidebar-scrim" aria-label="关闭侧栏" tabindex="-1" hidden></button>
-    <main class="stage" aria-label="文档阅读区">
-      <div id="viewer" class="viewer" tabindex="0" aria-label="PDF 文档内容">
+    <button id="sidebar-scrim" type="button" class="sidebar-scrim" aria-label="关闭侧栏" data-i18n-aria-label="closeSidebar" tabindex="-1" hidden></button>
+    <main class="stage" aria-label="文档阅读区" data-i18n-aria-label="readingArea">
+      <div id="viewer" class="viewer" tabindex="0" aria-label="PDF 文档内容" data-i18n-aria-label="pdfContent">
         <div id="pages" class="pages"></div>
       </div>
       <div id="state-layer" class="state-layer" hidden></div>
     </main>
   </div>
-  <div id="theme-menu" class="popover theme-menu" role="menu" aria-label="文档主题" hidden>
-    <div class="popover-heading"><span>文档主题</span><span class="popover-sub">纸张与墨色</span></div>
+  <div id="theme-menu" class="popover theme-menu" role="menu" aria-label="文档主题" data-i18n-aria-label="themeMenuTitle" hidden>
+    <div class="popover-heading"><span data-i18n="themeMenuTitle">文档主题</span><span class="popover-sub" data-i18n="themeMenuSub">纸张与墨色</span></div>
     <div id="theme-options" class="theme-options"></div>
   </div>
-  <div id="zoom-menu" class="popover zoom-menu" role="menu" aria-label="缩放方式" hidden></div>
+  <div id="language-menu" class="popover language-menu" role="menu" aria-label="界面语言" data-i18n-aria-label="languageMenuTitle" hidden>
+    <div class="popover-heading"><span data-i18n="languageMenuTitle">界面语言</span><span class="popover-sub" data-i18n="languageMenuSub">选择阅读器界面语言</span></div>
+    <div id="language-options" class="language-options"></div>
+  </div>
+  <div id="zoom-menu" class="popover zoom-menu" role="menu" aria-label="缩放方式" data-i18n-aria-label="zoomMenu" hidden></div>
+  <button id="fullscreen-exit" type="button" class="fullscreen-exit" aria-label="退出全屏 (Esc)" title="退出全屏 (Esc)" hidden>${icon('minimize', 16)}<span>退出全屏</span><kbd>Esc</kbd></button>
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>`;
 }
 
@@ -309,9 +344,11 @@ class PdfReaderApp {
     theme: 'auto',
     defaultZoom: 'fit-width',
     restoreLastPage: true,
+    language: DEFAULT_LANGUAGE,
   };
   private view: ReaderView = { ...DEFAULT_VIEW };
   private currentTheme: ThemeId = 'auto';
+  private language: LanguageId = DEFAULT_LANGUAGE;
   private palette!: ResolvedTheme;
   private envSignature = '';
   private bookmarks: Bookmark[] = [];
@@ -319,9 +356,13 @@ class PdfReaderApp {
   private numPages = 0;
   private views: PageView[] = [];
   private outline: OutlineState = { status: 'idle', items: [] };
+  private generatedOutline: GeneratedOutline | null = null;
+  private outlineGenerating = false;
+  private outlineGeneration = 0;
 
   private sidebarOpen = true;
   private sidebarTab: SidebarTab = 'bookmarks';
+  private fullscreen = false;
   private editingBookmarkId: string | null = null;
   private pendingAddition: PendingAddition | null = null;
   private pendingAdditionTimer: number | null = null;
@@ -355,6 +396,8 @@ class PdfReaderApp {
     this.app.setAttribute('aria-busy', 'true');
     this.app.innerHTML = buildShellMarkup(brandLogoUri);
     this.dom = this.cacheDom();
+    this.app.dataset.language = this.language;
+    document.documentElement.lang = this.language;
 
     const stored = this.readUiState();
     this.sidebarOpen = stored?.sidebarOpen ?? window.innerWidth >= 960;
@@ -367,6 +410,8 @@ class PdfReaderApp {
     this.updateCurrentPageUi();
     this.updateZoomControls();
     this.updateBookmarkControls();
+    this.updateFullscreenUi();
+    this.updateLanguageButton();
     this.renderOutline();
     this.observeViewport();
     this.observeHostEnvironment();
@@ -396,6 +441,11 @@ class PdfReaderApp {
       themeBtn: byId('theme-btn'),
       themeDot: byId('theme-dot'),
       themeLabel: byId('theme-label'),
+      languageBtn: byId('language-btn'),
+      languageMenu: byId('language-menu'),
+      languageOptions: byId('language-options'),
+      fullscreenBtn: byId('fullscreen-btn'),
+      fullscreenExit: byId('fullscreen-exit'),
       sidebar: byId('sidebar'),
       scrim: byId('sidebar-scrim'),
       tabs: [bookmarkTab, outlineTab],
@@ -406,6 +456,11 @@ class PdfReaderApp {
       outlinePanel: byId('outline-panel'),
       addBookmarkBtn: byId('add-bookmark-btn'),
       bookmarksList: byId('bookmarks-list'),
+      generateOutlineBtn: byId('generate-outline-btn'),
+      generateOutlineLabel: byId('generate-outline-label'),
+      clearOutlineBtn: byId('clear-outline-btn'),
+      outlineProgress: byId('outline-progress'),
+      outlineProgressLabel: byId('outline-progress-label'),
       outlineList: byId('outline-list'),
       viewer: byId('viewer'),
       pages: byId('pages'),
@@ -443,6 +498,10 @@ class PdfReaderApp {
     } catch {
       // State persistence is a convenience; the reader remains fully functional without it.
     }
+  }
+
+  private get t(): Messages {
+    return getMessages(this.language);
   }
 
   private post(message: WebviewToHostMessage): void {
@@ -514,8 +573,29 @@ class PdfReaderApp {
     this.dom.zoomIn.addEventListener('click', () => this.zoomBy('in'));
     this.dom.zoomMenuBtn.addEventListener('click', () => this.togglePopover('zoom'));
     this.dom.themeBtn.addEventListener('click', () => this.togglePopover('theme'));
+    this.dom.languageBtn.addEventListener('click', () => this.togglePopover('language'));
     this.dom.bookmarkToggle.addEventListener('click', () => this.toggleBookmarkAtCurrentPage());
     this.dom.addBookmarkBtn.addEventListener('click', () => this.handleAddBookmarkButton());
+    this.dom.fullscreenBtn.addEventListener('click', () => {
+      this.setFullscreen(!this.fullscreen, { restoreFocus: false });
+    });
+    this.dom.fullscreenExit.addEventListener('click', () => {
+      this.setFullscreen(false, { restoreFocus: true });
+    });
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement) {
+        if (this.fullscreen) {
+          this.setFullscreen(false, { nativeChange: true });
+        }
+      } else if (!this.fullscreen) {
+        // The browser fulfilled a pending request after the reader already left the mode.
+        this.exitNativeFullscreen();
+      }
+    });
+    this.dom.generateOutlineBtn.addEventListener('click', () => {
+      void this.handleGenerateOutline();
+    });
+    this.dom.clearOutlineBtn.addEventListener('click', () => this.handleClearGeneratedOutline());
 
     this.dom.bookmarkTab.addEventListener('click', () => this.setSidebarTab('bookmarks'));
     this.dom.outlineTab.addEventListener('click', () => this.setSidebarTab('outline'));
@@ -559,6 +639,20 @@ class PdfReaderApp {
         this.post({ type: 'setTheme', theme: nextTheme });
       }
     });
+    this.dom.languageOptions.addEventListener('click', (event: MouseEvent) => {
+      const target = (event.target as Element | null)?.closest<HTMLElement>('[data-language-id]');
+      const nextLanguage = target?.dataset.languageId;
+      if (!isLanguageId(nextLanguage)) {
+        return;
+      }
+      this.closePopover(true);
+      if (nextLanguage !== this.language || nextLanguage !== this.settings.language) {
+        this.settings = { ...this.settings, language: nextLanguage };
+        this.post({ type: 'setLanguage', language: nextLanguage });
+        this.applyLanguage(nextLanguage);
+        this.showToast(this.t.language.switched(LANGUAGE_NATIVE_NAMES[nextLanguage]));
+      }
+    });
 
     this.dom.zoomMenu.addEventListener('click', (event: MouseEvent) => {
       const target = event.target as Element | null;
@@ -584,6 +678,7 @@ class PdfReaderApp {
     });
     this.bindMenuNavigation(this.dom.themeMenu);
     this.bindMenuNavigation(this.dom.zoomMenu);
+    this.bindMenuNavigation(this.dom.languageMenu);
 
     this.dom.viewer.addEventListener('scroll', () => this.schedulePageDetection(), { passive: true });
     this.dom.viewer.addEventListener('wheel', (event: WheelEvent) => this.handleViewerWheel(event), {
@@ -604,6 +699,19 @@ class PdfReaderApp {
           this.enqueueRender(page, true);
         }
       }
+    });
+    this.dom.pages.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (event.key !== 'Enter') {
+        return;
+      }
+      const target = event.target as Element | null;
+      const link = target?.closest<HTMLAnchorElement>('a.pdf-link');
+      if (!link || !this.dom.pages.contains(link)) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      this.activatePdfLink(link);
     });
   }
 
@@ -651,7 +759,7 @@ class PdfReaderApp {
         const message = raw as unknown as Extract<HostToWebviewMessage, { type: 'init' }>;
         void this.handleInit(message).catch((error: unknown) => {
           console.error('[Honhsi PDF] 初始化失败', error);
-          this.showError('阅读器初始化失败。请关闭此标签页后重新打开 PDF。');
+          this.showError(this.t.loading.initError);
         });
         break;
       }
@@ -665,6 +773,13 @@ class PdfReaderApp {
       case 'themeChanged': {
         if (isThemeId(raw.theme)) {
           this.applyHostTheme(raw.theme);
+        }
+        break;
+      }
+      case 'languageChanged': {
+        if (isLanguageId(raw.language) && raw.language !== this.language) {
+          this.settings = { ...this.settings, language: raw.language };
+          this.applyLanguage(raw.language);
         }
         break;
       }
@@ -683,8 +798,13 @@ class PdfReaderApp {
       theme: isThemeId(message.settings?.theme) ? message.settings.theme : 'auto',
       defaultZoom: message.settings?.defaultZoom === 'fit-page' ? 'fit-page' : 'fit-width',
       restoreLastPage: message.settings?.restoreLastPage !== false,
+      language: isLanguageId(message.settings?.language) ? message.settings.language : DEFAULT_LANGUAGE,
     };
     this.bookmarks = sanitizeIncomingBookmarks(message.bookmarks) ?? [];
+    this.generatedOutline = sanitizeGeneratedOutline(message.generatedOutline);
+    this.outlineGeneration += 1;
+    this.outlineGenerating = false;
+    this.setOutlineProgress(null);
     const incoming = message.view ?? DEFAULT_VIEW;
     this.view = {
       page: clampPageValue(incoming.page, Number.MAX_SAFE_INTEGER),
@@ -701,6 +821,7 @@ class PdfReaderApp {
     document.title = `${this.resources.name} · Honhsi PDF`;
     pdfjsLib.GlobalWorkerOptions.workerSrc = this.resources.workerUri;
 
+    this.applyLanguage(this.settings.language);
     this.applyTheme(this.settings.theme, { rerender: false });
     this.renderBookmarks();
     this.updateBookmarkControls();
@@ -720,7 +841,11 @@ class PdfReaderApp {
     this.releaseDocument();
     this.clearPendingAddition();
     this.addingBookmark = false;
+    this.outlineGeneration += 1;
+    this.outlineGenerating = false;
+    this.setOutlineProgress(null);
     this.docReady = false;
+    this.updateFullscreenUi();
     this.numPages = 0;
     this.outline = { status: 'loading', items: [] };
     this.renderOutline();
@@ -729,7 +854,7 @@ class PdfReaderApp {
     this.updateBookmarkControls();
     this.app.dataset.ready = 'false';
     this.app.setAttribute('aria-busy', 'true');
-    this.showLoading('正在打开 PDF', '正在读取文档…');
+    this.showLoading(this.t.loading.openingTitle, this.t.loading.readingDetail);
 
     let task: PdfLoadingTask;
     try {
@@ -757,10 +882,10 @@ class PdfReaderApp {
         const fraction = clampNumber(progress.loaded / progress.total, 0, 1);
         this.setLoadingProgress(
           fraction,
-          `已读取 ${formatBytes(progress.loaded)} / ${formatBytes(progress.total)}`,
+          this.t.loading.progressRead(formatBytes(progress.loaded), formatBytes(progress.total)),
         );
       } else {
-        this.setLoadingProgress(null, '正在读取文档…');
+        this.setLoadingProgress(null, this.t.loading.readingDetail);
       }
     };
     task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
@@ -818,7 +943,7 @@ class PdfReaderApp {
       throw new Error('PDF has no pages');
     }
     this.numPages = total;
-    this.showLoading('正在排版页面', `正在解析版式 · 0 / ${total}`);
+    this.showLoading(this.t.loading.layoutTitle, this.t.loading.layoutProgress(0, total));
 
     const dims: PageDimensions[] = new Array<PageDimensions>(total);
     let nextIndex = 1;
@@ -838,7 +963,7 @@ class PdfReaderApp {
         dims[index - 1] = { width: viewport.width, height: viewport.height };
         done += 1;
         if (this.isShowingLoading()) {
-          this.setLoadingProgress(done / total, `正在解析版式 · ${done} / ${total}`);
+          this.setLoadingProgress(done / total, this.t.loading.layoutProgress(done, total));
         }
       }
     };
@@ -858,12 +983,14 @@ class PdfReaderApp {
     });
     this.dom.pages.replaceChildren(fragment);
     this.docReady = true;
+    this.updateFullscreenUi();
     this.app.dataset.ready = 'true';
     this.app.dataset.totalPages = String(total);
     this.app.setAttribute('aria-busy', 'false');
     this.hideStateLayer();
 
     void this.loadOutline(pdf, generation);
+    this.updateOutlineControls();
 
     const initialPage = clampPageValue(this.view.page, total);
     this.layoutPages(null);
@@ -884,7 +1011,7 @@ class PdfReaderApp {
     pageEl.dataset.status = 'idle';
     pageEl.dataset.rendered = 'false';
     pageEl.setAttribute('role', 'group');
-    pageEl.setAttribute('aria-label', `第 ${pageNumber} 页，共 ${this.numPages} 页`);
+    pageEl.setAttribute('aria-label', this.t.pageStatus(pageNumber, this.numPages));
     const loading = el('div', 'page-loading');
     loading.setAttribute('aria-hidden', 'true');
     loading.append(el('span', 'page-spinner'));
@@ -909,15 +1036,15 @@ class PdfReaderApp {
   private describeLoadError(error: unknown): string {
     const name = (error as { name?: string } | null)?.name ?? '';
     if (name === 'InvalidPDFException') {
-      return '这个文件不是有效的 PDF，或者文件内容已经损坏。';
+      return this.t.errors.invalidPdf;
     }
     if (name === 'MissingPDFException') {
-      return '找不到这个 PDF 文件，它可能已被移动或删除。';
+      return this.t.errors.missingPdf;
     }
     if (name === 'UnexpectedResponseException' || name === 'ResponseException') {
-      return '读取 PDF 文件失败，请确认文件仍然存在，并且当前账户有权限访问。';
+      return this.t.errors.unexpectedResponse;
     }
-    return '读取文档时遇到了问题。请确认文件完整、未被其他程序占用，然后重试。';
+    return this.t.errors.generic;
   }
 
   // ---------------------------------------------------------------------------
@@ -936,7 +1063,7 @@ class PdfReaderApp {
         <div class="state-icon loading-icon"><span class="state-spinner" aria-hidden="true"></span></div>
         <h2 id="state-title"></h2>
         <p class="state-filename" id="state-file"></p>
-        <div class="progress-track" role="progressbar" aria-label="PDF 加载进度" aria-valuemin="0" aria-valuemax="100">
+        <div class="progress-track" role="progressbar" aria-label="${escapeAttribute(this.t.loading.progressAria)}" aria-valuemin="0" aria-valuemax="100">
           <div class="progress-fill" id="state-progress"></div>
         </div>
         <p class="state-note" id="state-detail"></p>
@@ -974,26 +1101,27 @@ class PdfReaderApp {
   }
 
   private showPasswordPrompt(isIncorrect: boolean): void {
+    const t = this.t.password;
     this.dom.stateLayer.hidden = false;
     this.dom.stateLayer.innerHTML = `
       <form id="password-form" class="state-card password-card" novalidate>
         <div class="state-icon password-icon">${icon('lock', 22)}</div>
-        <h2>这份 PDF 受密码保护</h2>
-        <p>输入文档密码后即可在本机阅读。密码不会被保存或上传。</p>
+        <h2>${t.title}</h2>
+        <p>${t.body}</p>
         <p class="state-filename">${this.escapeHtml(this.resources?.name ?? '')}</p>
         <label class="password-field" for="pdf-password">
-          <span class="password-label">文档密码</span>
+          <span class="password-label">${t.label}</span>
           <span class="password-control">
             <input id="pdf-password" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="password-error" required>
-            <button id="password-visibility" type="button" class="icon-btn password-visibility" aria-label="显示密码" title="显示密码">${icon('eye', 17)}</button>
+            <button id="password-visibility" type="button" class="icon-btn password-visibility" aria-label="${escapeAttribute(t.show)}" title="${escapeAttribute(t.show)}">${icon('eye', 17)}</button>
           </span>
         </label>
-        <p id="password-error" class="password-error" role="alert" ${isIncorrect ? '' : 'hidden'}>密码不正确，请重新输入。</p>
+        <p id="password-error" class="password-error" role="alert" ${isIncorrect ? '' : 'hidden'}>${t.incorrect}</p>
         <div class="password-actions">
-          <button id="password-cancel" type="button" class="btn-link">取消</button>
-          <button id="password-submit" type="submit" class="btn-primary">解锁并阅读</button>
+          <button id="password-cancel" type="button" class="btn-link">${t.cancel}</button>
+          <button id="password-submit" type="submit" class="btn-primary">${t.submit}</button>
         </div>
-        <p class="password-hint">忘记密码？PDF 的打开密码无法绕过，请向文档提供者获取。</p>
+        <p class="password-hint">${t.hint}</p>
       </form>`;
     const form = byId<HTMLFormElement>('password-form');
     const input = byId<HTMLInputElement>('pdf-password');
@@ -1006,14 +1134,14 @@ class PdfReaderApp {
       const showing = input.type === 'text';
       input.type = showing ? 'password' : 'text';
       visibility.innerHTML = icon(showing ? 'eye' : 'eyeOff', 17);
-      const label = showing ? '显示密码' : '隐藏密码';
+      const label = showing ? this.t.password.show : this.t.password.hide;
       visibility.setAttribute('aria-label', label);
       visibility.title = label;
       input.focus();
     });
     cancel.addEventListener('click', () => {
       const generation = this.loadGeneration;
-      this.showError('需要输入密码才能打开这份 PDF。');
+      this.showError(this.t.password.required);
       if (generation === this.loadGeneration) {
         void this.loadingTask?.destroy().catch(() => undefined);
       }
@@ -1022,7 +1150,7 @@ class PdfReaderApp {
       event.preventDefault();
       const password = input.value;
       if (!password) {
-        errorEl.textContent = '请输入文档密码。';
+        errorEl.textContent = this.t.password.empty;
         errorEl.hidden = false;
         input.focus();
         return;
@@ -1036,22 +1164,23 @@ class PdfReaderApp {
       input.disabled = true;
       visibility.disabled = true;
       submit.disabled = true;
-      submit.textContent = '正在解锁…';
-      this.showLoading('正在解锁文档', '正在验证密码…');
+      submit.textContent = this.t.password.unlocking;
+      this.showLoading(this.t.password.loadingTitle, this.t.password.verifying);
       updatePassword(password);
     });
   }
 
   private showError(message: string): void {
+    const t = this.t.errors;
     this.dom.stateLayer.hidden = false;
     this.dom.stateLayer.innerHTML = `
       <div class="state-card error-card" role="alert">
         <div class="state-icon error-icon">${icon('alert', 26)}</div>
-        <h2>无法打开这份 PDF</h2>
+        <h2>${t.errorTitle}</h2>
         <p id="state-error-message"></p>
         <div class="state-actions">
-          <button id="retry-load" type="button" class="btn-primary">重试</button>
-          <button id="choose-other" type="button" class="btn-secondary">选择其他文件</button>
+          <button id="retry-load" type="button" class="btn-primary">${t.retry}</button>
+          <button id="choose-other" type="button" class="btn-secondary">${t.chooseOther}</button>
         </div>
       </div>`;
     byId('state-error-message').textContent = message;
@@ -1309,7 +1438,7 @@ class PdfReaderApp {
   }
 
   private announcePage(page: number): void {
-    const message = el('span', 'sr-only', `第 ${page} 页，共 ${this.numPages} 页`);
+    const message = el('span', 'sr-only', this.t.pageStatus(page, this.numPages));
     message.setAttribute('role', 'status');
     this.dom.toastRegion.append(message);
     window.setTimeout(() => message.remove(), 1200);
@@ -1422,8 +1551,8 @@ class PdfReaderApp {
     if (!raw || !Number.isInteger(parsed) || parsed < 1 || parsed > this.numPages) {
       this.showToast(
         this.numPages === 1
-          ? '这份文档只有 1 页'
-          : `请输入 1–${this.numPages} 之间的页码`,
+          ? this.t.nav.pageOnlyOne
+          : this.t.nav.pageRange(this.numPages),
       );
       this.dom.pageInput.value = String(this.currentPage);
       return;
@@ -1474,7 +1603,9 @@ class PdfReaderApp {
     this.dom.pageInput.disabled = !this.docReady;
     this.dom.pageInput.setAttribute(
       'aria-label',
-      this.numPages > 0 ? `当前页，共 ${this.numPages} 页` : '当前页',
+      this.numPages > 0
+        ? this.t.nav.currentPageAria(this.numPages)
+        : this.t.nav.currentPageAriaIdle,
     );
     this.dom.pageTotal.textContent = `/ ${this.numPages || 1}`;
     this.dom.prevPage.disabled = !this.docReady || this.currentPage <= 1;
@@ -1482,7 +1613,8 @@ class PdfReaderApp {
   }
 
   private updateZoomControls(): void {
-    const label = zoomModeLabel(this.view.zoomMode, this.view.zoomPercent);
+    const t = this.t;
+    const label = localizedZoomLabel(t, this.view.zoomMode, this.view.zoomPercent);
     this.dom.zoomLabel.textContent = label;
     this.dom.zoomOut.disabled = !this.docReady || this.view.zoomPercent <= MIN_ZOOM_PERCENT + 0.05;
     this.dom.zoomIn.disabled = !this.docReady || this.view.zoomPercent >= MAX_ZOOM_PERCENT - 0.05;
@@ -1490,12 +1622,12 @@ class PdfReaderApp {
     this.dom.zoomMenuBtn.setAttribute(
       'aria-label',
       this.docReady
-        ? `缩放方式，当前${label}，实际 ${formatZoomPercent(this.view.zoomPercent)}`
-        : '缩放方式',
+        ? t.zoom.buttonAria(label, formatZoomPercent(this.view.zoomPercent))
+        : t.zoom.buttonAriaIdle,
     );
     this.dom.zoomMenuBtn.title = this.docReady
-      ? `缩放方式 · 实际 ${formatZoomPercent(this.view.zoomPercent)} · Ctrl + 滚轮可缩放`
-      : '缩放方式';
+      ? t.zoom.buttonTitle(formatZoomPercent(this.view.zoomPercent))
+      : t.zoom.buttonTitleIdle;
     this.app.dataset.zoomMode = this.view.zoomMode;
     this.app.dataset.zoomPercent = String(Math.round(this.view.zoomPercent));
     if (this.popover?.kind === 'zoom') {
@@ -1737,7 +1869,7 @@ class PdfReaderApp {
       view.el
         .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .page-error')
         .forEach((node) => node.remove());
-      this.showPageError(view, '这一页暂时无法显示');
+      this.showPageError(view, this.t.errors.pageError);
       view.status = 'error';
       view.el.dataset.status = 'error';
       view.el.dataset.rendered = 'false';
@@ -1763,7 +1895,7 @@ class PdfReaderApp {
     view.el.querySelectorAll(':scope > .page-error').forEach((node) => node.remove());
     const panel = el('div', 'page-error');
     panel.append(el('p', '', message));
-    const retry = el('button', 'btn-secondary btn-small', '重新加载此页');
+    const retry = el('button', 'btn-secondary btn-small', this.t.errors.retryPage);
     retry.type = 'button';
     retry.dataset.retryPage = String(view.number);
     panel.append(retry);
@@ -1856,6 +1988,9 @@ class PdfReaderApp {
   ): Promise<HTMLAnchorElement | null> {
     const anchor = document.createElement('a');
     anchor.className = 'pdf-link';
+    anchor.setAttribute('role', 'link');
+    anchor.tabIndex = 0;
+    anchor.draggable = false;
     anchor.style.left = `${rect.left}px`;
     anchor.style.top = `${rect.top}px`;
     anchor.style.width = `${rect.width}px`;
@@ -1865,11 +2000,11 @@ class PdfReaderApp {
     if (externalUrl) {
       anchor.dataset.linkType = 'external';
       anchor.dataset.linkUrl = externalUrl;
-      anchor.href = externalUrl;
-      anchor.target = '_blank';
-      anchor.rel = 'noopener noreferrer';
+      // Deliberately no href/target: VS Code webviews open real anchors themselves.
+      // Combined with our openLink message that would open the URL twice, so every
+      // activation goes through the host exactly once.
       anchor.title = externalUrl;
-      anchor.setAttribute('aria-label', `打开外部链接：${externalUrl}`);
+      anchor.setAttribute('aria-label', this.t.openExternalLabel(externalUrl));
       return anchor;
     }
 
@@ -1880,7 +2015,6 @@ class PdfReaderApp {
       }
       anchor.dataset.linkType = 'internal';
       anchor.dataset.linkPage = String(destination.page);
-      anchor.href = `#page=${destination.page}`;
       const topCoordinate = destinationTopCoordinate(destination.array);
       if (topCoordinate !== null && viewport.rotation === 0) {
         const [, viewportY] = viewport.convertToViewportPoint(0, topCoordinate);
@@ -1889,7 +2023,7 @@ class PdfReaderApp {
           anchor.dataset.linkOffset = offsetRatio.toFixed(4);
         }
       }
-      const label = `跳转到第 ${destination.page} 页`;
+      const label = this.t.jumpToPage(destination.page);
       anchor.title = label;
       anchor.setAttribute('aria-label', label);
       return anchor;
@@ -1902,7 +2036,6 @@ class PdfReaderApp {
       }
       anchor.dataset.linkType = 'action';
       anchor.dataset.linkAction = annotation.action;
-      anchor.href = '#';
       anchor.title = label;
       anchor.setAttribute('aria-label', label);
       return anchor;
@@ -1941,13 +2074,13 @@ class PdfReaderApp {
   private namedActionLabel(action: string): string | null {
     switch (action) {
       case 'FirstPage':
-        return '转到第一页';
+        return this.t.links.firstPage;
       case 'LastPage':
-        return '转到最后一页';
+        return this.t.links.lastPage;
       case 'NextPage':
-        return '转到下一页';
+        return this.t.links.nextPage;
       case 'PrevPage':
-        return '转到上一页';
+        return this.t.links.prevPage;
       default:
         return null;
     }
@@ -2087,19 +2220,22 @@ class PdfReaderApp {
   }
 
   private updateThemeButton(): void {
-    const name = this.currentTheme === 'auto' ? '跟随 VS Code' : getThemeDefinition(this.currentTheme).name;
+    const t = this.t;
+    const name = this.currentTheme === 'auto' ? t.theme.autoName : t.theme.presets[this.currentTheme].name;
     const primary = resolveThemePrimaryColor(this.currentTheme, this.getThemeEnvironment(), this.palette);
     this.dom.themeLabel.textContent = name;
     this.dom.themeDot.style.setProperty('--dot-color', rgbToCss(primary));
-    const description = `更改文档主题，当前：${name}`;
+    const description = t.theme.buttonAria(name);
     this.dom.themeBtn.setAttribute('aria-label', description);
     this.dom.themeBtn.title = description;
   }
 
   private renderThemeOptions(): void {
+    const t = this.t.theme;
     const environment = this.getThemeEnvironment();
     const autoPalette = resolveTheme('auto', environment);
-    const kindName = environment.kind === 'dark' || environment.kind === 'high-contrast' ? '深色' : '浅色';
+    const kindName =
+      environment.kind === 'dark' || environment.kind === 'high-contrast' ? t.kindDark : t.kindLight;
     interface Option {
       id: ThemeId;
       name: string;
@@ -2111,16 +2247,16 @@ class PdfReaderApp {
     const options: Option[] = [
       {
         id: 'auto',
-        name: '跟随 VS Code',
-        description: `随编辑器主题自动切换 · 当前${kindName}`,
+        name: t.autoName,
+        description: t.autoDesc(kindName),
         paper: autoPalette.paper,
         ink: autoPalette.ink,
         auto: true,
       },
       ...THEME_DEFINITIONS.map((definition) => ({
         id: definition.id,
-        name: definition.name,
-        description: definition.description,
+        name: t.presets[definition.id].name,
+        description: t.presets[definition.id].description,
         paper: definition.paper,
         ink: definition.ink,
       })),
@@ -2143,7 +2279,7 @@ class PdfReaderApp {
       const name = el('span', 'theme-name');
       name.append(el('span', '', option.name));
       if (option.auto) {
-        name.append(el('span', 'auto-tag', '自动'));
+        name.append(el('span', 'auto-tag', t.autoTag));
       }
       copy.append(name, el('span', 'theme-desc', option.description));
 
@@ -2156,7 +2292,7 @@ class PdfReaderApp {
   }
 
   // ---------------------------------------------------------------------------
-  // Popovers (theme picker and zoom menu)
+  // Popovers (theme picker, language picker and zoom menu)
   // ---------------------------------------------------------------------------
 
   private togglePopover(kind: PopoverKind): void {
@@ -2165,12 +2301,16 @@ class PdfReaderApp {
       return;
     }
     this.closePopover(false);
-    const menu = kind === 'theme' ? this.dom.themeMenu : this.dom.zoomMenu;
-    const trigger = kind === 'theme' ? this.dom.themeBtn : this.dom.zoomMenuBtn;
+    const menu =
+      kind === 'theme' ? this.dom.themeMenu : kind === 'zoom' ? this.dom.zoomMenu : this.dom.languageMenu;
+    const trigger =
+      kind === 'theme' ? this.dom.themeBtn : kind === 'zoom' ? this.dom.zoomMenuBtn : this.dom.languageBtn;
     if (kind === 'theme') {
       this.renderThemeOptions();
-    } else {
+    } else if (kind === 'zoom') {
       this.renderZoomMenu();
+    } else {
+      this.renderLanguageOptions();
     }
     menu.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
@@ -2205,7 +2345,12 @@ class PdfReaderApp {
     const width = menu.offsetWidth;
     const height = menu.offsetHeight;
     const margin = 10;
-    let left = kind === 'theme' ? triggerRect.right - width : triggerRect.left + triggerRect.width / 2 - width / 2;
+    let left =
+      kind === 'theme'
+        ? triggerRect.right - width
+        : kind === 'language'
+          ? triggerRect.left
+          : triggerRect.left + triggerRect.width / 2 - width / 2;
     left = clampNumber(left, margin, Math.max(margin, window.innerWidth - width - margin));
     let top = triggerRect.bottom + 8;
     if (top + height > window.innerHeight - margin) {
@@ -2217,9 +2362,10 @@ class PdfReaderApp {
   }
 
   private renderZoomMenu(): void {
+    const t = this.t.zoom;
     const menu = this.dom.zoomMenu;
     const fragment = document.createDocumentFragment();
-    const heading = el('div', 'zoom-section-label', '缩放方式');
+    const heading = el('div', 'zoom-section-label', t.menuHeading);
     fragment.append(heading);
     for (const mode of ['fit-width', 'fit-page'] as const) {
       const button = el('button', 'zoom-option');
@@ -2227,7 +2373,7 @@ class PdfReaderApp {
       button.setAttribute('role', 'menuitemradio');
       button.setAttribute('aria-checked', String(this.view.zoomMode === mode));
       button.dataset.zoomMode = mode;
-      const label = mode === 'fit-width' ? '适合宽度' : '适合页面';
+      const label = mode === 'fit-width' ? t.fitWidth : t.fitPage;
       button.append(el('span', 'zoom-option-label', label));
       button.append(
         el('span', 'zoom-value', formatZoomPercent(this.fitScale(mode) / PDF_TO_CSS * 100)),
@@ -2238,7 +2384,7 @@ class PdfReaderApp {
       fragment.append(button);
     }
     fragment.append(el('div', 'zoom-divider'));
-    const presetHeading = el('div', 'zoom-section-label', '固定比例');
+    const presetHeading = el('div', 'zoom-section-label', t.fixedHeading);
     fragment.append(presetHeading);
     const presets = el('div', 'zoom-presets');
     for (const percent of [50, 75, 100, 125, 150, 200, 300, 400]) {
@@ -2253,13 +2399,102 @@ class PdfReaderApp {
       }
       chip.setAttribute(
         'aria-label',
-        `${percent}% 缩放，设为 ${percent}%`,
+        t.presetAria(percent),
       );
       presets.append(chip);
     }
     fragment.append(presets);
-    fragment.append(el('p', 'popover-hint', '按住 Ctrl 并滚动鼠标滚轮，可快速放大或缩小。'));
+    fragment.append(el('p', 'popover-hint', t.hint));
     menu.replaceChildren(fragment);
+  }
+
+  private renderLanguageOptions(): void {
+    const fragment = document.createDocumentFragment();
+    for (const language of LANGUAGE_IDS) {
+      const button = el('button', 'language-option');
+      button.type = 'button';
+      button.setAttribute('role', 'menuitemradio');
+      button.setAttribute('aria-checked', String(language === this.language));
+      button.dataset.languageId = language;
+      if (language === this.language) {
+        button.classList.add('is-active');
+      }
+      const name = el('span', 'language-option-name', LANGUAGE_NATIVE_NAMES[language]);
+      const code = el('span', 'language-option-code', language);
+      const check = el('span', 'language-option-check');
+      check.innerHTML = icon('check', 15);
+      button.append(name, code, check);
+      fragment.append(button);
+    }
+    this.dom.languageOptions.replaceChildren(fragment);
+  }
+
+  private updateLanguageButton(): void {
+    const nativeName = LANGUAGE_NATIVE_NAMES[this.language];
+    const label = this.t.language.buttonAria(nativeName);
+    this.dom.languageBtn.setAttribute('aria-label', label);
+    this.dom.languageBtn.title = label;
+    this.dom.languageBtn.dataset.language = this.language;
+  }
+
+  private localizeStaticShell(): void {
+    const shell = this.t.shell;
+    const valueFor = (key: string | undefined): string | null => {
+      if (!key || !(key in shell)) {
+        return null;
+      }
+      const value = shell[key as keyof Messages['shell']];
+      return typeof value === 'string' ? value : null;
+    };
+    for (const node of this.app.querySelectorAll<HTMLElement>('[data-i18n]')) {
+      const value = valueFor(node.dataset.i18n);
+      if (value !== null) {
+        node.textContent = value;
+      }
+    }
+    for (const node of this.app.querySelectorAll<HTMLElement>('[data-i18n-aria-label]')) {
+      const value = valueFor(node.dataset.i18nAriaLabel);
+      if (value !== null) {
+        node.setAttribute('aria-label', value);
+      }
+    }
+    for (const node of this.app.querySelectorAll<HTMLElement>('[data-i18n-title]')) {
+      const value = valueFor(node.dataset.i18nTitle);
+      if (value !== null) {
+        node.title = value;
+      }
+    }
+  }
+
+  /**
+   * Switches every visible reader string (including dynamically rendered lists and
+   * overlays' controls) to the selected language without rebuilding the page DOM.
+   */
+  private applyLanguage(language: LanguageId): void {
+    this.language = language;
+    this.settings = { ...this.settings, language };
+    document.documentElement.lang = language;
+    this.app.dataset.language = language;
+    if (this.popover) {
+      this.closePopover(false);
+    }
+    this.localizeStaticShell();
+    this.updateLanguageButton();
+    this.updateCurrentPageUi();
+    this.updateZoomControls();
+    this.updateThemeButton();
+    this.renderThemeOptions();
+    this.renderZoomMenu();
+    this.renderLanguageOptions();
+    this.updateBookmarkControls();
+    this.updateFullscreenUi();
+    this.updateOutlineControls();
+    this.setSidebarOpen(this.sidebarOpen, false);
+    this.renderBookmarks();
+    this.renderOutline();
+    for (const view of this.views) {
+      view.el.setAttribute('aria-label', this.t.pageStatus(view.number, this.numPages));
+    }
   }
 
   private handleGlobalKeydown(event: KeyboardEvent): void {
@@ -2280,6 +2515,11 @@ class PdfReaderApp {
       target instanceof HTMLSelectElement ||
       (target instanceof HTMLElement && target.isContentEditable);
     if (event.key === 'Escape') {
+      if (this.fullscreen) {
+        event.preventDefault();
+        this.setFullscreen(false, { restoreFocus: true });
+        return;
+      }
       if (!typing && this.sidebarOpen && window.innerWidth <= 760) {
         this.setSidebarOpen(false);
       }
@@ -2301,9 +2541,103 @@ class PdfReaderApp {
     if (event.ctrlKey || event.metaKey || event.altKey) {
       return;
     }
+    if ((event.key === 'f' || event.key === 'F' || event.key === 'F11') && this.docReady) {
+      event.preventDefault();
+      this.setFullscreen(!this.fullscreen);
+      return;
+    }
     if ((event.key === 'b' || event.key === 'B') && this.docReady) {
       event.preventDefault();
       this.toggleBookmarkAtCurrentPage();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Fullscreen reading
+  // ---------------------------------------------------------------------------
+
+  private updateFullscreenUi(): void {
+    const t = this.t.fullscreen;
+    const active = this.fullscreen;
+    this.app.classList.toggle('is-fullscreen', active);
+    this.app.dataset.fullscreen = active ? 'true' : 'false';
+    this.dom.fullscreenBtn.disabled = !this.docReady;
+    this.dom.fullscreenBtn.setAttribute('aria-pressed', String(active));
+    const label = active ? t.exitLabel : t.enterLabel;
+    this.dom.fullscreenBtn.setAttribute('aria-label', label);
+    this.dom.fullscreenBtn.title = label;
+    this.dom.fullscreenBtn.innerHTML = icon(active ? 'minimize' : 'maximize', 18);
+    this.dom.fullscreenExit.hidden = !active;
+    this.dom.fullscreenExit.setAttribute('aria-label', t.exitLabel);
+    this.dom.fullscreenExit.title = t.exitLabel;
+    this.dom.fullscreenExit.innerHTML = `${icon('minimize', 16)}<span>${t.exitButton}</span><kbd>Esc</kbd>`;
+  }
+
+  private setFullscreen(
+    active: boolean,
+    options: { restoreFocus?: boolean; nativeChange?: boolean } = {},
+  ): void {
+    if (active === this.fullscreen) {
+      return;
+    }
+    if (active && !this.docReady) {
+      return;
+    }
+    this.fullscreen = active;
+    this.updateFullscreenUi();
+    this.updateScrimVisibility();
+    this.post({ type: 'setWindowFullscreen', active });
+    if (active) {
+      this.closePopover(false);
+      this.hideToast();
+      this.dom.viewer.focus({ preventScroll: true });
+      this.requestNativeFullscreen();
+      this.showToast(this.t.fullscreen.enterToast, { duration: 3200 });
+    } else {
+      if (!options.nativeChange) {
+        this.exitNativeFullscreen();
+      }
+      this.hideToast();
+      if (options.restoreFocus) {
+        this.dom.fullscreenBtn.focus({ preventScroll: true });
+      }
+    }
+    this.queueFitRelayout();
+    if (this.popover) {
+      this.positionPopover(this.popover.menu, this.popover.trigger, this.popover.kind);
+    }
+  }
+
+  /**
+   * Asks the browser for true fullscreen. VS Code webviews may refuse the request (the
+   * host controls the iframe's permissions); the in-reader immersive layout already
+   * fills the webview and stays active in that case, so this is a progressive enhancement.
+   */
+  private requestNativeFullscreen(): void {
+    if (document.fullscreenElement) {
+      return;
+    }
+    try {
+      const result = document.documentElement.requestFullscreen?.();
+      if (result && typeof result.catch === 'function') {
+        result.catch(() => undefined);
+      }
+    } catch {
+      // Keep the immersive layout.
+    }
+  }
+
+  private exitNativeFullscreen(): void {
+    if (!document.fullscreenElement) {
+      return;
+    }
+    try {
+      const result = document.exitFullscreen?.();
+      if (result && typeof result.catch === 'function') {
+        result.catch(() => undefined);
+      }
+    } catch {
+      // The browser may already have left fullscreen.
     }
   }
 
@@ -2316,7 +2650,7 @@ class PdfReaderApp {
     this.app.classList.toggle('sidebar-open', open);
     this.app.dataset.sidebar = open ? 'open' : 'closed';
     this.dom.sidebarToggle.setAttribute('aria-expanded', String(open));
-    const label = open ? '收起侧栏' : '展开侧栏';
+    const label = open ? this.t.shell.collapseSidebar : this.t.shell.expandSidebar;
     this.dom.sidebarToggle.setAttribute('aria-label', label);
     this.dom.sidebarToggle.title = label;
     this.updateScrimVisibility();
@@ -2329,7 +2663,7 @@ class PdfReaderApp {
   }
 
   private updateScrimVisibility(): void {
-    this.dom.scrim.hidden = !(this.sidebarOpen && window.innerWidth <= 760);
+    this.dom.scrim.hidden = !(this.sidebarOpen && !this.fullscreen && window.innerWidth <= 760);
   }
 
   private setSidebarTab(tab: SidebarTab, persist = true): void {
@@ -2381,8 +2715,8 @@ class PdfReaderApp {
     if (pending.mode === 'edit') {
       this.startEditingBookmark(added.id);
     } else {
-      this.showToast(`已添加书签 · 第 ${added.page} 页`, {
-        actionLabel: '重命名',
+      this.showToast(this.t.bookmarks.addedToast(added.page), {
+        actionLabel: this.t.bookmarks.renameAction,
         onAction: () => this.startEditingBookmark(added.id),
         duration: 6000,
       });
@@ -2422,8 +2756,8 @@ class PdfReaderApp {
       if (mode === 'edit') {
         this.startEditingBookmark(existing.id);
       } else {
-        this.showToast('当前页已有书签', {
-          actionLabel: '重命名',
+        this.showToast(this.t.bookmarks.alreadyToast, {
+          actionLabel: this.t.bookmarks.renameAction,
           onAction: () => this.startEditingBookmark(existing.id),
         });
       }
@@ -2452,7 +2786,7 @@ class PdfReaderApp {
         console.warn('[Honhsi PDF] 无法生成书签标题', error);
         this.addingBookmark = false;
         if (generation === this.loadGeneration && this.docReady && !this.findBookmarkOnPage(page)) {
-          this.sendBookmarkAddition(page, `第 ${page} 页`, mode);
+          this.sendBookmarkAddition(page, this.t.pageFallback(page), mode);
         }
       });
   }
@@ -2483,15 +2817,15 @@ class PdfReaderApp {
   private async deriveBookmarkTitle(page: number): Promise<string> {
     const pdf = this.pdf;
     if (!pdf) {
-      return `第 ${page} 页`;
+      return this.t.pageFallback(page);
     }
     try {
       const pdfPage = await pdf.getPage(page);
       const content = await pdfPage.getTextContent();
       const title = deriveTitleFromTextItems(content.items as unknown as PdfTextItemLike[]);
-      return title || `第 ${page} 页`;
+      return title || this.t.pageFallback(page);
     } catch {
-      return `第 ${page} 页`;
+      return this.t.pageFallback(page);
     }
   }
 
@@ -2508,8 +2842,8 @@ class PdfReaderApp {
     this.renderBookmarks();
     this.updateBookmarkControls();
     this.post({ type: 'removeBookmark', id });
-    this.showToast(`已删除书签 · 第 ${bookmark.page} 页`, {
-      actionLabel: '撤销',
+    this.showToast(this.t.bookmarks.deleteToast(bookmark.page), {
+      actionLabel: this.t.bookmarks.undoAction,
       onAction: () => this.undoRemoveBookmark(bookmark),
       duration: 7000,
     });
@@ -2517,7 +2851,7 @@ class PdfReaderApp {
 
   private undoRemoveBookmark(bookmark: Bookmark): void {
     if (this.bookmarks.some((item) => item.id === bookmark.id || item.page === bookmark.page)) {
-      this.showToast('无法撤销：该页已有书签');
+      this.showToast(this.t.bookmarks.cannotUndo);
       return;
     }
     this.bookmarks = sortBookmarks([...this.bookmarks, { ...bookmark }]);
@@ -2561,7 +2895,7 @@ class PdfReaderApp {
     const title = truncateTitle(rawValue);
     if (!title) {
       this.renderBookmarks();
-      this.showToast('书签标题不能为空，已保留原标题');
+      this.showToast(this.t.bookmarks.emptyTitleToast);
       return;
     }
     if (title === bookmark.title) {
@@ -2658,12 +2992,13 @@ class PdfReaderApp {
   }
 
   private updateBookmarkControls(): void {
+    const t = this.t.bookmarks;
     const bookmark = this.docReady ? this.findBookmarkOnPage() : undefined;
     const hasBookmark = Boolean(bookmark);
     this.dom.bookmarkToggle.disabled = !this.docReady;
     this.dom.bookmarkToggle.classList.toggle('is-active', hasBookmark);
     this.dom.bookmarkToggle.setAttribute('aria-pressed', String(hasBookmark));
-    const toggleLabel = hasBookmark ? '移除当前页书签 (B)' : '添加书签 (B)';
+    const toggleLabel = hasBookmark ? t.toggleRemove : t.toggleAdd;
     this.dom.bookmarkToggle.innerHTML = icon(hasBookmark ? 'bookmarkFilled' : 'bookmark', 19);
     this.dom.bookmarkToggle.setAttribute('aria-label', toggleLabel);
     this.dom.bookmarkToggle.title = toggleLabel;
@@ -2671,16 +3006,17 @@ class PdfReaderApp {
     this.dom.addBookmarkBtn.disabled = !this.docReady;
     this.dom.addBookmarkBtn.classList.toggle('is-saved', hasBookmark);
     this.dom.addBookmarkBtn.innerHTML = hasBookmark
-      ? `${icon('pencil', 16)}<span>编辑当前页书签</span>`
-      : `${icon('plus', 16)}<span>收藏当前页</span><kbd>B</kbd>`;
+      ? `${icon('pencil', 16)}<span>${t.editButton}</span>`
+      : `${icon('plus', 16)}<span>${t.addButton}</span><kbd>B</kbd>`;
     this.dom.addBookmarkBtn.setAttribute(
       'aria-label',
-      hasBookmark ? `编辑第 ${this.currentPage} 页的书签` : '收藏当前页',
+      hasBookmark ? t.editButtonAria(this.currentPage) : t.addButtonAria,
     );
     this.app.dataset.bookmarkCount = String(this.bookmarks.length);
   }
 
   private renderBookmarks(): void {
+    const t = this.t.bookmarks;
     const list = this.dom.bookmarksList;
     list.replaceChildren();
     const count = this.bookmarks.length;
@@ -2691,8 +3027,8 @@ class PdfReaderApp {
       list.append(
         this.makeEmptyState(
           'bookmark',
-          '还没有书签',
-          '点击右上角的书签按钮，或按 <kbd>B</kbd> 收藏当前页。<br>你可以在侧栏中重命名书签，也可以撤销误删。',
+          t.emptyTitle,
+          t.emptyTextHtml,
         ),
       );
       return;
@@ -2705,6 +3041,7 @@ class PdfReaderApp {
   }
 
   private renderBookmarkItem(bookmark: Bookmark): HTMLLIElement {
+    const t = this.t.bookmarks;
     const isEditing = bookmark.id === this.editingBookmarkId;
     const isCurrent = bookmark.page === this.currentPage;
     const li = el(
@@ -2721,24 +3058,24 @@ class PdfReaderApp {
       input.autocomplete = 'off';
       input.spellcheck = false;
       input.dataset.bookmarkInput = bookmark.id;
-      input.setAttribute('aria-label', '书签标题');
+      input.setAttribute('aria-label', t.editInputAria);
       const save = el('button', 'mini-btn primary');
       save.type = 'button';
       save.dataset.action = 'save';
       save.dataset.id = bookmark.id;
-      save.title = '保存 (Enter)';
-      save.setAttribute('aria-label', '保存标题');
+      save.title = t.saveTitle;
+      save.setAttribute('aria-label', t.saveAria);
       save.innerHTML = icon('check', 14);
-      save.append(el('span', '', '保存'));
+      save.append(el('span', '', t.saveText));
       const cancel = el('button', 'mini-btn');
       cancel.type = 'button';
       cancel.dataset.action = 'cancel';
       cancel.dataset.id = bookmark.id;
-      cancel.title = '取消 (Esc)';
-      cancel.setAttribute('aria-label', '取消重命名');
+      cancel.title = t.cancelTitle;
+      cancel.setAttribute('aria-label', t.cancelAria);
       cancel.innerHTML = icon('close', 14);
-      cancel.append(el('span', '', '取消'));
-      editor.append(input, save, cancel, el('p', 'edit-hint', 'Enter 保存 · Esc 取消'));
+      cancel.append(el('span', '', t.cancelText));
+      editor.append(input, save, cancel, el('p', 'edit-hint', t.editHint));
       li.append(editor);
       return li;
     }
@@ -2747,25 +3084,25 @@ class PdfReaderApp {
     link.type = 'button';
     link.dataset.action = 'open';
     link.dataset.id = bookmark.id;
-    link.title = `跳转到第 ${bookmark.page} 页`;
+    link.title = this.t.jumpToPage(bookmark.page);
     if (isCurrent) {
       link.setAttribute('aria-current', 'page');
     }
     const chip = el('span', 'page-chip');
     chip.setAttribute('aria-hidden', 'true');
-    chip.append(el('span', 'page-chip-num', String(bookmark.page)), el('span', 'page-chip-unit', '页'));
+    chip.append(el('span', 'page-chip-num', String(bookmark.page)), el('span', 'page-chip-unit', t.pageUnit));
     const copy = el('span', 'bookmark-copy');
     copy.append(
       el('span', 'bookmark-title', bookmark.title),
-      el('span', 'bookmark-meta', formatBookmarkDate(bookmark.createdAt)),
+      el('span', 'bookmark-meta', formatLocalizedBookmarkDate(bookmark.createdAt, t.date)),
     );
     link.append(chip, copy);
 
     const actions = el('div', 'bookmark-actions');
-    const edit = makeIconButton('bookmark-action', icon('pencil', 15), '重命名书签');
+    const edit = makeIconButton('bookmark-action', icon('pencil', 15), t.renameBookmarkAria);
     edit.dataset.action = 'edit';
     edit.dataset.id = bookmark.id;
-    const remove = makeIconButton('bookmark-action delete', icon('trash', 15), '删除书签');
+    const remove = makeIconButton('bookmark-action delete', icon('trash', 15), t.deleteBookmarkAria);
     remove.dataset.action = 'delete';
     remove.dataset.id = bookmark.id;
     actions.append(edit, remove);
@@ -2872,35 +3209,52 @@ class PdfReaderApp {
       if (page === null && children.length === 0) {
         continue;
       }
-      const title = (node.title || '').replace(/\s+/g, ' ').trim() || '未命名章节';
+      const title = (node.title || '').replace(/\s+/g, ' ').trim() || this.t.unnamedChapter;
       entries.push({ title, page, children });
     }
     return entries;
   }
 
   private renderOutline(): void {
+    const t = this.t.outline;
     const host = this.dom.outlineList;
     host.replaceChildren();
-    if (this.outline.status === 'idle' || this.outline.status === 'loading') {
-      const skeleton = el('div', 'outline-skeleton');
-      skeleton.setAttribute('aria-label', '正在读取文档目录');
-      const widths = [82, 66, 74, 52, 70];
-      for (const width of widths) {
-        const row = el('div', 'skeleton-row');
-        const bar = el('span', 'skeleton-bar');
-        bar.style.width = `${width}%`;
-        row.append(bar);
-        skeleton.append(row);
+    this.updateOutlineControls();
+    if (this.generatedOutline) {
+      const entries = this.generatedOutline.entries;
+      const sourceLabel =
+        this.generatedOutline.source === 'headings'
+          ? t.sourceHeadings
+          : this.generatedOutline.source === 'bookmarks'
+            ? t.sourceBookmarks
+            : t.sourcePages;
+      const summary = el(
+        'p',
+        'outline-summary outline-summary-generated',
+        t.summaryIntelligent(countOutlineEntries(entries), sourceLabel),
+      );
+      summary.title = t.localOnlyTitle;
+      const root = el('ul', 'outline-tree outline-tree-generated');
+      for (const item of entries) {
+        root.append(this.renderOutlineEntry(item, 0));
       }
-      host.append(skeleton);
+      host.append(summary, root);
+      return;
+    }
+    if (this.outline.status === 'idle' || this.outline.status === 'loading') {
+      host.append(this.makeOutlineSkeleton([82, 66, 74, 52, 70], t.skeletonReading));
+      return;
+    }
+    if (this.outlineGenerating && this.outline.items.length === 0) {
+      host.append(this.makeOutlineSkeleton([78, 58, 86, 64], t.skeletonGenerating));
       return;
     }
     if (this.outline.status === 'error') {
       host.append(
         this.makeEmptyState(
           'alert',
-          '目录读取失败',
-          '这份文档的章节目录暂时无法读取。<br>你仍然可以正常阅读页面并使用书签。',
+          t.errorTitle,
+          t.errorTextHtml,
         ),
       );
       return;
@@ -2909,14 +3263,14 @@ class PdfReaderApp {
       host.append(
         this.makeEmptyState(
           'fileText',
-          '没有内置目录',
-          '这份 PDF 没有可用的章节目录。<br>可以在「书签」中收藏你关心的页面。',
+          t.emptyTitle,
+          t.emptyTextHtml,
         ),
       );
       return;
     }
-    const count = this.countOutlineItems(this.outline.items);
-    const summary = el('p', 'outline-summary', `文档目录 · ${count} 个条目`);
+    const count = countOutlineEntries(this.outline.items);
+    const summary = el('p', 'outline-summary', t.summaryBuiltin(count));
     const root = el('ul', 'outline-tree');
     for (const item of this.outline.items) {
       root.append(this.renderOutlineEntry(item, 0));
@@ -2924,8 +3278,142 @@ class PdfReaderApp {
     host.append(summary, root);
   }
 
-  private countOutlineItems(items: OutlineEntry[]): number {
-    return items.reduce((total, item) => total + 1 + this.countOutlineItems(item.children), 0);
+  private makeOutlineSkeleton(widths: readonly number[], label: string): HTMLDivElement {
+    const skeleton = el('div', 'outline-skeleton');
+    skeleton.setAttribute('aria-label', label);
+    for (const width of widths) {
+      const row = el('div', 'skeleton-row');
+      const bar = el('span', 'skeleton-bar');
+      bar.style.width = `${width}%`;
+      row.append(bar);
+      skeleton.append(row);
+    }
+    return skeleton;
+  }
+
+  private updateOutlineControls(): void {
+    const t = this.t.outline;
+    const generating = this.outlineGenerating;
+    const hasGenerated = this.generatedOutline !== null;
+    this.dom.generateOutlineBtn.disabled = !this.docReady || generating;
+    this.dom.generateOutlineBtn.setAttribute('aria-busy', String(generating));
+    this.dom.generateOutlineLabel.textContent = generating
+      ? t.generating
+      : hasGenerated
+        ? t.regenerate
+        : t.generate;
+    this.dom.generateOutlineBtn.title = generating
+      ? t.generatingTitle
+      : hasGenerated
+        ? t.regenerateTitle
+        : t.generateTitle;
+    this.dom.generateOutlineBtn.setAttribute(
+      'aria-label',
+      hasGenerated && !generating ? t.regenerateAria : t.generateAria,
+    );
+    this.dom.clearOutlineBtn.hidden = !hasGenerated;
+    this.dom.clearOutlineBtn.disabled = generating;
+    const builtinAvailable = this.outline.items.length > 0;
+    this.dom.clearOutlineBtn.textContent = builtinAvailable ? t.restoreBuiltin : t.clear;
+    this.dom.clearOutlineBtn.title = builtinAvailable
+      ? t.restoreTitle
+      : t.clearTitle;
+    this.dom.outlinePanel.setAttribute('aria-busy', String(generating));
+  }
+
+  private setOutlineProgress(done: number | null, total = this.numPages): void {
+    const t = this.t.outline;
+    const progress = this.dom.outlineProgress;
+    if (done === null || total <= 0) {
+      progress.hidden = true;
+      this.dom.outlineProgressLabel.textContent = t.progressInitial;
+      return;
+    }
+    progress.hidden = false;
+    const percent = Math.round(clampNumber(done / total, 0, 1) * 100);
+    this.dom.outlineProgressLabel.textContent =
+      done >= total ? t.progressOrganizing : t.progressAnalyzing(percent);
+  }
+
+  private async handleGenerateOutline(): Promise<void> {
+    const pdf = this.pdf;
+    if (!this.docReady || !pdf || this.outlineGenerating) {
+      return;
+    }
+    const generation = this.loadGeneration;
+    const token = ++this.outlineGeneration;
+    const total = this.numPages;
+    this.outlineGenerating = true;
+    this.setOutlineProgress(0, total);
+    this.renderOutline();
+    try {
+      const pages: OutlinePageText[] = [];
+      for (let pageNumber = 1; pageNumber <= total; pageNumber += 1) {
+        if (generation !== this.loadGeneration || token !== this.outlineGeneration) {
+          return;
+        }
+        const page = await pdf.getPage(pageNumber);
+        const content = await page.getTextContent();
+        if (generation !== this.loadGeneration || token !== this.outlineGeneration) {
+          return;
+        }
+        pages.push({
+          page: pageNumber,
+          items: content.items as unknown as OutlinePageText['items'],
+        });
+        this.setOutlineProgress(pageNumber, total);
+        if (pageNumber % 4 === 0) {
+          // Let the progress indicator paint while large documents are being scanned.
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        }
+      }
+      this.setOutlineProgress(total, total);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      if (generation !== this.loadGeneration || token !== this.outlineGeneration) {
+        return;
+      }
+      const generated = detectOutline(pages, { bookmarks: this.bookmarks });
+      if (generation !== this.loadGeneration || token !== this.outlineGeneration) {
+        return;
+      }
+      if (!generated) {
+        this.showToast(this.t.outline.noTextToast);
+        return;
+      }
+      this.generatedOutline = generated;
+      this.post({ type: 'saveGeneratedOutline', outline: generated });
+      const count = countOutlineEntries(generated.entries);
+      const sourceLabel =
+        generated.source === 'headings'
+          ? this.t.outline.toastSourceHeadings
+          : generated.source === 'bookmarks'
+            ? this.t.outline.toastSourceBookmarks
+            : this.t.outline.toastSourcePages;
+      this.showToast(this.t.outline.generatedToast(count, sourceLabel), { duration: 4500 });
+    } catch (error) {
+      if (generation === this.loadGeneration && token === this.outlineGeneration) {
+        console.warn('[Honhsi PDF] 生成目录失败', error);
+        this.showToast(this.t.outline.failedToast);
+      }
+    } finally {
+      if (token === this.outlineGeneration) {
+        this.outlineGenerating = false;
+        this.setOutlineProgress(null);
+        this.renderOutline();
+      }
+    }
+  }
+
+  private handleClearGeneratedOutline(): void {
+    if (!this.generatedOutline || this.outlineGenerating) {
+      return;
+    }
+    this.generatedOutline = null;
+    this.post({ type: 'saveGeneratedOutline', outline: null });
+    this.renderOutline();
+    this.showToast(
+      this.outline.items.length > 0 ? this.t.outline.clearedBuiltinToast : this.t.outline.clearedToast,
+    );
   }
 
   private renderOutlineEntry(entry: OutlineEntry, depth: number): HTMLLIElement {
@@ -2936,7 +3424,7 @@ class PdfReaderApp {
       button.type = 'button';
       button.dataset.outlinePage = String(entry.page);
       button.style.setProperty('--depth', String(cappedDepth));
-      button.title = `${entry.title} · 第 ${entry.page} 页`;
+      button.title = this.t.outline.entryTitle(entry.title, entry.page);
       button.append(el('span', 'outline-marker'), el('span', 'outline-title', entry.title));
       button.append(el('span', 'outline-page', String(entry.page)));
       li.append(button);
@@ -2981,7 +3469,7 @@ class PdfReaderApp {
       });
       toast.append(action);
     }
-    const dismiss = makeIconButton('toast-dismiss', icon('close', 14), '关闭通知');
+    const dismiss = makeIconButton('toast-dismiss', icon('close', 14), this.t.toast.dismiss);
     dismiss.addEventListener('click', () => this.hideToast());
     toast.append(dismiss);
     region.append(toast);
@@ -2997,8 +3485,26 @@ class PdfReaderApp {
   }
 }
 
+function detectBrowserLanguage(): LanguageId {
+  const raw = (typeof navigator !== 'undefined' ? navigator.language : '').toLowerCase();
+  if (raw.startsWith('zh')) {
+    return /hant|tw|hk|mo/.test(raw) ? 'zh-TW' : 'zh-CN';
+  }
+  if (raw.startsWith('ko')) {
+    return 'ko';
+  }
+  if (raw.startsWith('ja')) {
+    return 'ja';
+  }
+  if (raw.startsWith('en')) {
+    return 'en';
+  }
+  return DEFAULT_LANGUAGE;
+}
+
 function showFatalShellError(error: unknown): void {
   console.error('[Honhsi PDF] 启动失败', error);
+  const t = getMessages(detectBrowserLanguage()).fatal;
   const root = document.getElementById('app');
   if (!root) {
     return;
@@ -3006,8 +3512,8 @@ function showFatalShellError(error: unknown): void {
   root.className = 'boot';
   root.innerHTML = '';
   const card = el('div', 'boot-card');
-  card.append(el('div', 'boot-name', 'Honhsi PDF 启动失败'));
-  card.append(el('div', 'boot-note', '请关闭此标签页后重试。如果问题持续出现，请查看“Honhsi PDF”输出面板。'));
+  card.append(el('div', 'boot-name', t.title));
+  card.append(el('div', 'boot-note', t.note));
   root.append(card);
 }
 

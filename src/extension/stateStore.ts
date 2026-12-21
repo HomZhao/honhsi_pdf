@@ -6,8 +6,10 @@ import {
   MIN_ZOOM_PERCENT,
   isZoomMode,
   type Bookmark,
+  type GeneratedOutline,
   type ReaderView,
 } from '../shared/protocol';
+import { sanitizeGeneratedOutline } from '../shared/outline';
 
 const STORAGE_KEY = 'honhsiPdf.library.v1';
 const MAX_PAGE = 1_000_000;
@@ -26,6 +28,7 @@ interface StoreDependencies {
 interface LibraryData {
   bookmarks: Map<string, Bookmark[]>;
   views: Map<string, ReaderView>;
+  outlines: Map<string, GeneratedOutline>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -91,7 +94,7 @@ function compareBookmarks(a: Bookmark, b: Bookmark): number {
 }
 
 function emptyLibrary(): LibraryData {
-  return { bookmarks: new Map(), views: new Map() };
+  return { bookmarks: new Map(), views: new Map(), outlines: new Map() };
 }
 
 /**
@@ -134,6 +137,18 @@ export function sanitizeLibrary(raw: unknown): LibraryData {
       }
     }
   }
+
+  if (isRecord(raw.outlines)) {
+    for (const [docKey, outline] of Object.entries(raw.outlines)) {
+      if (!isSafeKey(docKey)) {
+        continue;
+      }
+      const sanitized = sanitizeGeneratedOutline(outline);
+      if (sanitized) {
+        result.outlines.set(docKey, sanitized);
+      }
+    }
+  }
   return result;
 }
 
@@ -166,6 +181,30 @@ export class ReaderStateStore {
   getView(docKey: string): ReaderView | null {
     const view = this.state.views.get(docKey);
     return view ? { ...view } : null;
+  }
+
+  getGeneratedOutline(docKey: string): GeneratedOutline | null {
+    const outline = this.state.outlines.get(docKey);
+    return outline ? structuredClone(outline) : null;
+  }
+
+  async saveGeneratedOutline(docKey: string, raw: unknown): Promise<GeneratedOutline | null> {
+    if (raw === null || raw === undefined) {
+      if (this.state.outlines.delete(docKey)) {
+        await this.commit();
+      }
+      return null;
+    }
+    const outline = sanitizeGeneratedOutline(raw);
+    if (!outline) {
+      return null;
+    }
+    if (JSON.stringify(this.state.outlines.get(docKey)) === JSON.stringify(outline)) {
+      return structuredClone(outline);
+    }
+    this.state.outlines.set(docKey, outline);
+    await this.commit();
+    return structuredClone(outline);
   }
 
   addBookmark(
@@ -268,6 +307,11 @@ export class ReaderStateStore {
         [...this.state.views.entries()]
           .sort(([a], [b]) => a.localeCompare(b))
           .map(([key, view]) => [key, { ...view }]),
+      ),
+      outlines: Object.fromEntries(
+        [...this.state.outlines.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, outline]) => [key, outline]),
       ),
     };
   }
