@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.vsix
+.npm-cache/
+.tmp/
+.vscode-test/
+test-results/
+playwright-report/
+*.log
+docs/screenshots

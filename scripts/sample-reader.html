@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>把重要的页面，留在手边。— Honhsi PDF 阅读示例</title>
+<style>
+  @page { size: A4; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #fff; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    color: #243531;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .sheet {
+    position: relative;
+    width: 210mm;
+    height: 297mm;
+    overflow: hidden;
+    break-after: page;
+    page-break-after: always;
+    background: #f7f2e8;
+    color: #253630;
+  }
+  .sheet:last-child { break-after: auto; page-break-after: auto; }
+  .pad { position: absolute; inset: 0; padding: 19mm 20mm 18mm; }
+  .serif { font-family: "SimSun", "Songti SC", "Noto Serif CJK SC", Georgia, serif; }
+  .latin { font-family: Georgia, "Times New Roman", serif; }
+  .folio {
+    position: absolute;
+    left: 20mm; right: 20mm; bottom: 10mm;
+    display: flex; justify-content: space-between; align-items: center;
+    padding-top: 3.2mm;
+    border-top: 0.35mm solid rgba(37, 54, 48, 0.18);
+    font-size: 8pt; letter-spacing: 0.08em; color: #7b8378;
+  }
+  .folio .num { font-family: Georgia, serif; color: #a85a39; font-size: 9pt; letter-spacing: 0.06em; }
+  .running {
+    display: flex; justify-content: space-between; align-items: baseline;
+    margin-bottom: 17mm;
+    font-size: 8.5pt; letter-spacing: 0.14em; color: #8b8678;
+  }
+  .running b { color: #b25f3d; font-weight: 700; }
+  h2 {
+    margin: 0 0 8mm;
+    font-size: 31pt; line-height: 1.32; letter-spacing: -0.02em; font-weight: 700;
+    color: #1f302c;
+  }
+  h2 em { font-family: "SimSun", "Songti SC", serif; font-style: normal; color: #b25f3d; }
+  .kicker {
+    font-size: 8.5pt; font-weight: 700; letter-spacing: 0.22em; color: #b25f3d;
+  }
+
+  /* ---------- Cover ---------- */
+  .cover { background: #f4eee2; }
+  .cover::before {
+    content: ""; position: absolute; width: 142mm; height: 142mm; border-radius: 50%;
+    right: -48mm; top: -42mm;
+    background: radial-gradient(circle at 38% 40%, #e8bc9d 0%, #d28b62 48%, #b7603e 100%);
+    box-shadow: 0 0 0 9mm rgba(183, 96, 62, 0.07), 0 0 0 19mm rgba(183, 96, 62, 0.045);
+  }
+  .cover::after {
+    content: ""; position: absolute; width: 84mm; height: 84mm; border-radius: 50%;
+    left: -31mm; bottom: 49mm; border: 0.45mm solid rgba(58, 101, 90, 0.25);
+  }
+  .cover .pad { padding-top: 17mm; }
+  .cover-top { display: flex; justify-content: space-between; align-items: center; position: relative; z-index: 2; }
+  .wordmark { font-size: 15pt; font-weight: 800; letter-spacing: 0.08em; color: #20332f; }
+  .wordmark i { font-family: Georgia, serif; font-size: 7.5pt; font-style: normal; font-weight: 400; letter-spacing: 0.22em; color: #a85a39; margin-left: 4mm; }
+  .issue { font-size: 8pt; letter-spacing: 0.14em; color: #5e685e; background: rgba(255, 252, 246, 0.6); padding: 1.7mm 3.2mm; border: 0.3mm solid rgba(37, 54, 48, 0.2); border-radius: 8mm; }
+  .cover-body { position: relative; z-index: 2; margin-top: 45mm; width: 155mm; }
+  .cover .kicker { margin-bottom: 7mm; color: #9d4f31; }
+  .cover h1 {
+    margin: 0 0 9mm;
+    font-family: "SimSun", "Songti SC", "Noto Serif CJK SC", Georgia, serif;
+    font-weight: 700; font-size: 49pt; line-height: 1.27; letter-spacing: -0.035em;
+    color: #1c302c;
+  }
+  .cover h1 em { font-style: normal; color: #b25a37; position: relative; white-space: nowrap; }
+  .cover h1 em::after { content: ""; position: absolute; left: 1mm; right: -1mm; bottom: 0.8mm; height: 2.2mm; background: rgba(206, 130, 87, 0.25); border-radius: 2mm; z-index: -1; }
+  .lead { margin: 0; font-size: 13.5pt; line-height: 1.95; color: #4f5d55; letter-spacing: 0.01em; }
+  .cover-features { display: flex; flex-wrap: wrap; gap: 3mm; margin-top: 13mm; }
+  .cover-features span { padding: 2.2mm 4mm; border-radius: 20mm; font-size: 9.5pt; letter-spacing: 0.05em; background: rgba(255, 252, 246, 0.75); border: 0.3mm solid rgba(37, 54, 48, 0.18); color: #334740; }
+  .cover-features span:nth-child(2) { background: rgba(220, 163, 126, 0.22); border-color: rgba(178, 90, 55, 0.25); color: #814529; }
+  .cover-glyph {
+    position: absolute; right: -12mm; bottom: 27mm; z-index: 1;
+    font-family: "SimSun", "Songti SC", serif; font-size: 270pt; line-height: 1;
+    color: rgba(178, 90, 55, 0.075); transform: rotate(-6deg); user-select: none;
+  }
+  .cover-ribbon {
+    position: absolute; right: 24mm; bottom: 37mm; z-index: 3; width: 32mm; height: 50mm;
+    background: #365e54; color: #f5eedf; padding: 5mm 4mm; transform: rotate(5deg);
+    box-shadow: 0 4mm 10mm rgba(27, 49, 43, 0.2);
+    font-size: 8pt; line-height: 1.8; letter-spacing: 0.04em;
+  }
+  .cover-ribbon b { display: block; font-family: Georgia, serif; font-size: 22pt; font-weight: 400; line-height: 1; margin-bottom: 3mm; color: #efc8ac; }
+
+  /* ---------- Article ---------- */
+  .article { background: #fbf8f1; }
+  .article .running, .palette .running, .focus .running { margin-bottom: 14mm; }
+  .article h2 { width: 154mm; }
+  .article-deck { margin: -1mm 0 11mm; font-size: 12.5pt; line-height: 1.8; color: #6c746a; width: 154mm; }
+  .article-grid { display: grid; grid-template-columns: 112mm 1fr; gap: 11mm; }
+  .article-copy { font-family: "SimSun", "Songti SC", "Noto Serif CJK SC", Georgia, serif; font-size: 11.6pt; line-height: 2.04; color: #35453f; text-align: justify; }
+  .article-copy p { margin: 0 0 5.2mm; }
+  .article-copy p:first-child::first-letter {
+    float: left; font-family: Georgia, "Times New Roman", serif; font-size: 45pt; line-height: 0.82;
+    color: #b25f3d; padding: 1.2mm 2.5mm 0 0;
+  }
+  .pullquote {
+    margin: 8mm 0 0; padding: 6mm 7mm 6mm 0; border-top: 0.4mm solid #b25f3d; border-bottom: 0.3mm solid rgba(37,54,48,.16);
+    font-family: "SimSun", "Songti SC", serif; font-size: 17pt; line-height: 1.7; color: #20342f; font-weight: 700;
+  }
+  .pullquote small { display: block; margin-top: 3mm; font-family: "Microsoft YaHei", sans-serif; font-size: 8.5pt; font-weight: 400; letter-spacing: 0.12em; color: #938a79; }
+  .margin-note { margin-top: 4mm; padding: 6mm 5.5mm; background: #e8eee4; border-radius: 2mm; border-top: 1.4mm solid #507b6c; }
+  .margin-note h3 { margin: 0 0 3.2mm; font-size: 11pt; color: #25463c; letter-spacing: 0.03em; }
+  .margin-note p { margin: 0 0 4mm; font-size: 9.6pt; line-height: 1.85; color: #486157; }
+  .margin-note ol { margin: 0; padding: 0 0 0 5mm; font-size: 9.3pt; line-height: 1.95; color: #38544a; }
+  .margin-note li::marker { color: #b25f3d; font-family: Georgia, serif; font-weight: 700; }
+  .margin-stamp { margin-top: 13mm; margin-left: auto; width: 25mm; height: 25mm; border-radius: 50%; border: 0.55mm solid rgba(178, 90, 55, 0.55); display: grid; place-items: center; color: #b25f3d; transform: rotate(-10deg); font-family: "SimSun", serif; font-size: 10pt; line-height: 1.35; text-align: center; letter-spacing: 0.1em; }
+
+  /* ---------- Palette page ---------- */
+  .palette { background: #f5f1e9; }
+  .palette-deck { margin: 0 0 9mm; max-width: 150mm; font-size: 12pt; line-height: 1.85; color: #667068; }
+  .swatch-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4.5mm; }
+  .swatch-card { border-radius: 2.4mm; overflow: hidden; background: #fff; box-shadow: 0 1.2mm 4mm rgba(51, 44, 32, 0.1); border: 0.3mm solid rgba(45, 52, 45, 0.11); }
+  .swatch-sample { height: 29mm; padding: 6mm 5.5mm; display: flex; flex-direction: column; justify-content: space-between; }
+  .swatch-sample .aa { font-family: Georgia, "Times New Roman", "SimSun", serif; font-size: 23pt; line-height: 1; }
+  .swatch-sample .line { height: 1.1mm; width: 70%; border-radius: 1mm; opacity: 0.5; }
+  .swatch-sample .line.short { width: 45%; opacity: 0.32; }
+  .swatch-meta { display: flex; justify-content: space-between; align-items: center; padding: 3.2mm 4mm; background: #fffdf9; color: #4b5149; }
+  .swatch-meta b { font-size: 9.4pt; letter-spacing: 0.04em; }
+  .swatch-meta span { font-family: Consolas, monospace; font-size: 7pt; color: #989384; }
+  .chart-card { margin-top: 9mm; padding: 7mm 7mm 5mm; background: #203631; border-radius: 2.6mm; color: #eef1e7; }
+  .chart-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 6mm; }
+  .chart-head b { font-size: 11.5pt; font-weight: 600; letter-spacing: 0.03em; }
+  .chart-head span { font-family: Georgia, serif; font-size: 8pt; letter-spacing: 0.1em; color: #b6c5b8; }
+  .bars { display: flex; align-items: flex-end; justify-content: space-between; gap: 5mm; height: 36mm; padding: 0 2mm; border-bottom: 0.3mm solid rgba(238, 241, 231, 0.25); }
+  .bar-wrap { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 2mm; }
+  .bar { width: 100%; max-width: 13mm; border-radius: 1mm 1mm 0 0; background: #e1a57d; }
+  .bar.b2 { background: #c87d58; } .bar.b3 { background: #8bb2a0; } .bar.b4 { background: #e2b27e; } .bar.b5 { background: #c97f5e; } .bar.b6 { background: #83a89a; } .bar.b7 { background: #e8c098; }
+  .bar-value { font-family: Georgia, serif; font-size: 8pt; color: #e8d4bf; }
+  .bar-labels { display: flex; justify-content: space-between; gap: 5mm; padding: 2.5mm 2mm 0; }
+  .bar-labels span { flex: 1; text-align: center; font-size: 8pt; color: #aabdb3; letter-spacing: 0.08em; }
+  .palette-foot { display: flex; justify-content: space-between; gap: 12mm; margin-top: 7mm; font-size: 9.5pt; line-height: 1.8; color: #667068; }
+  .palette-foot p { margin: 0; }
+  .palette-foot .note { color: #975335; }
+
+  /* ---------- Focus page ---------- */
+  .focus { background: #f9f6ee; }
+  .focus h2 { width: 158mm; }
+  .focus-deck { margin: -1mm 0 10mm; font-size: 12pt; line-height: 1.85; color: #687269; max-width: 150mm; }
+  .tip-list { display: flex; flex-direction: column; gap: 4.2mm; }
+  .tip { display: grid; grid-template-columns: 14mm 1fr auto; align-items: center; gap: 5mm; padding: 5.5mm 6mm; background: #fffdf8; border-radius: 2.4mm; border: 0.3mm solid rgba(38, 53, 47, 0.11); box-shadow: 0 1mm 3mm rgba(49, 42, 30, 0.05); }
+  .tip-no { width: 12mm; height: 12mm; display: grid; place-items: center; border-radius: 50%; background: #e9efe8; color: #406356; font-family: Georgia, serif; font-size: 13pt; }
+  .tip-copy b { display: block; margin-bottom: 1.2mm; font-size: 11.5pt; color: #20362f; letter-spacing: 0.01em; }
+  .tip-copy span { font-size: 9.3pt; line-height: 1.7; color: #73796f; }
+  .key { display: inline-flex; align-items: center; justify-content: center; min-width: 8mm; height: 7mm; padding: 0 2.4mm; border: 0.35mm solid rgba(38, 53, 47, 0.25); border-bottom-width: 0.8mm; border-radius: 1.4mm; background: #f4efe3; font-family: Consolas, "Microsoft YaHei", monospace; font-size: 8.5pt; color: #3e4f47; white-space: nowrap; }
+  .key-group { display: flex; align-items: center; gap: 1.5mm; color: #8c8c80; font-size: 9pt; white-space: nowrap; }
+  .focus-bottom { display: grid; grid-template-columns: 1fr 70mm; gap: 10mm; margin-top: 8mm; align-items: stretch; }
+  .checklist { padding: 6.5mm 7mm; background: #eef0e4; border-radius: 2.4mm; border-left: 1.6mm solid #507b6c; }
+  .checklist h3 { margin: 0 0 4mm; font-size: 12pt; color: #29463c; }
+  .checklist ul { margin: 0; padding: 0; list-style: none; }
+  .checklist li { display: flex; align-items: flex-start; gap: 3mm; margin: 0 0 3.1mm; font-size: 9.8pt; line-height: 1.65; color: #40554b; }
+  .checklist li:last-child { margin-bottom: 0; }
+  .checkmark { flex: none; width: 4.2mm; height: 4.2mm; margin-top: 1.1mm; border: 0.35mm solid #567c6d; border-radius: 1mm; background: rgba(255,255,255,.55); }
+  .quote-card { position: relative; display: flex; flex-direction: column; justify-content: space-between; padding: 6mm; background: #b25f3d; color: #fff5e9; border-radius: 2.4mm; overflow: hidden; }
+  .quote-card::before { content: "“"; position: absolute; right: 2mm; top: -10mm; font-family: Georgia, serif; font-size: 100pt; color: rgba(255, 245, 233, 0.2); }
+  .quote-card p { position: relative; margin: 0; font-family: "SimSun", "Songti SC", serif; font-size: 16pt; line-height: 1.75; font-weight: 700; }
+  .quote-card small { position: relative; margin-top: 5mm; font-family: Georgia, serif; font-size: 7.5pt; letter-spacing: 0.12em; opacity: 0.8; }
+
+  /* ---------- Closing page ---------- */
+  .closing { background: #1d3230; color: #f4eedf; }
+  .closing::before { content: ""; position: absolute; width: 120mm; height: 120mm; border-radius: 50%; border: 0.5mm solid rgba(231, 182, 147, 0.2); right: -48mm; top: -35mm; box-shadow: 0 0 0 14mm rgba(231, 182, 147, 0.035), 0 0 0 29mm rgba(231, 182, 147, 0.022); }
+  .closing .pad { padding-top: 22mm; }
+  .closing .running { color: #93a9a0; }
+  .closing .running b { color: #e2a27e; }
+  .closing .kicker { color: #e1a27e; margin-bottom: 7mm; }
+  .closing h2 { margin: 0 0 9mm; color: #f6f0e1; font-size: 40pt; line-height: 1.36; font-weight: 700; letter-spacing: -0.03em; }
+  .closing h2 em { color: #e2a27e; font-family: "SimSun", "Songti SC", serif; font-style: normal; }
+  .closing .lead { width: 136mm; color: #b8c8be; font-size: 12.5pt; line-height: 1.95; }
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5mm; margin-top: 15mm; }
+  .step { padding-top: 5mm; border-top: 0.45mm solid rgba(226, 162, 126, 0.55); }
+  .step b { display: block; margin-bottom: 4mm; font-family: Georgia, serif; font-size: 23pt; font-weight: 400; color: #e2a27e; line-height: 1; }
+  .step h3 { margin: 0 0 2.2mm; font-size: 11.5pt; color: #f0ebdd; }
+  .step p { margin: 0; font-size: 9.4pt; line-height: 1.8; color: #a8bcb3; }
+  .closing-quote { position: absolute; left: 20mm; right: 20mm; bottom: 37mm; padding: 7mm 8mm; border-radius: 2.4mm; background: rgba(244, 238, 223, 0.07); border: 0.3mm solid rgba(244, 238, 223, 0.16); }
+  .closing-quote p { margin: 0; font-family: "SimSun", "Songti SC", serif; font-size: 16.5pt; line-height: 1.7; color: #efe9da; }
+  .closing-quote small { display: block; margin-top: 2.5mm; font-size: 8pt; letter-spacing: 0.14em; color: #e2a27e; }
+  .closing .folio { border-top-color: rgba(244, 238, 223, 0.22); color: #8ea79c; }
+  .closing .folio .num { color: #e2a27e; }
+</style>
+</head>
+<body>
+
+  <!-- 01 · Cover -->
+  <section class="sheet cover">
+    <div class="pad">
+      <div class="cover-top">
+        <div class="wordmark">honhsi<i>PDF READER</i></div>
+        <div class="issue">阅读示例 · 2026</div>
+      </div>
+      <div class="cover-body">
+        <div class="kicker">PDF READER FOR VISUAL STUDIO CODE</div>
+        <h1>把重要的页面，<br><em>留在手边。</em></h1>
+        <p class="lead">一款安静、专注的 PDF 阅读器。<br>书签记得你读到哪，纸张随你的心情变色。</p>
+        <div class="cover-features">
+          <span>页内书签</span><span>七种纸色</span><span>跟随 VS Code</span><span>本地阅读</span>
+        </div>
+      </div>
+    </div>
+    <div class="cover-glyph" aria-hidden="true">阅</div>
+    <div class="cover-ribbon">
+      <b>05</b>
+      页阅读样张<br>
+      附目录与书签<br>
+      打开即读
+    </div>
+    <div class="folio"><span>Honhsi PDF · 阅读示例</span><span class="num">01 — 05</span></div>
+  </section>
+
+  <!-- 02 · Article -->
+  <section class="sheet article">
+    <div class="pad">
+      <div class="running"><span><b>01</b> &nbsp; / &nbsp; 阅读</span><span>HONHSI READING NOTES</span></div>
+      <h2>阅读，是一处<br>随身携带的<em>安静</em>。</h2>
+      <p class="article-deck">屏幕上的文字越来越多，能让人慢下来的页面却越来越少。于是我们做了 Honhsi：不打扰，不喧哗，只把一份 PDF 好好地摊开在你面前。</p>
+      <div class="article-grid">
+        <div class="article-copy">
+          <p>我们习惯在通勤的地铁里翻几页书，在午休前读一篇论文，在深夜把一份报告读到最后一页。阅读从来不只是获取信息，它更像是在纷杂的日常里，为自己留出一小块不被打断的时间。</p>
+          <p>一份真正好用的 PDF 阅读器，应该像一张安静的桌子：纸色柔和，字迹清楚，翻页顺手。它不会在你正读到兴头上时弹出提示，也不会把重要的工具藏进层层菜单。</p>
+          <p>当某一页让你停下来，点一下书签吧。下一次打开文档时，Honhsi 会带你回到那一页，也会把书签的标题留在侧栏里，像一枚夹在书页之间的纸条。</p>
+          <p>如果眼睛有些疲惫，就换一种纸色。羊皮纸的暖黄、青笺的沉静、夜读的深蓝，都只是为了让文字更好地抵达。</p>
+          <div class="pullquote">“好的阅读工具，<br>是让你忘记工具本身。”</div>
+          <small style="display:block; margin-top:3mm; font-size:8pt; letter-spacing:.12em; color:#978f80;">—— Honhsi 设计手记</small>
+        </div>
+        <aside class="margin-note">
+          <h3>把书签当作路标</h3>
+          <p>不必记住页码。把那些值得再读一遍的段落收藏起来，它们会按页码排好，等你回来。</p>
+          <ol>
+            <li>翻到想收藏的页面</li>
+            <li>按一下键盘上的 <b>B</b></li>
+            <li>在侧栏里重命名它</li>
+            <li>下次点击书签即可返回</li>
+          </ol>
+        </aside>
+      </div>
+      <div class="margin-stamp">慢读<br>细看</div>
+    </div>
+    <div class="folio"><span>Honhsi PDF · 阅读示例</span><span class="num">02 — 05</span></div>
+  </section>
+
+  <!-- 03 · Palette -->
+  <section class="sheet palette">
+    <div class="pad">
+      <div class="running"><span><b>02</b> &nbsp; / &nbsp; 纸色</span><span>COLOUR &amp; TEMPERATURE</span></div>
+      <h2>色彩，是阅读的<em>温度</em>。</h2>
+      <p class="palette-deck">同一页文字，换一种纸色，就有了不同的心情。点击右上角的调色板，或者让页面自动跟随 VS Code 的明暗主题——纸张会变，文字依然清晰。</p>
+      <div class="swatch-grid">
+        <div class="swatch-card">
+          <div class="swatch-sample" style="background:#fffdf8;color:#27241f;"><div class="aa">Aa 文</div><div class="line" style="background:#27241f;"></div><div class="line short" style="background:#27241f;"></div></div>
+          <div class="swatch-meta"><b>素白</b><span>#FFFDF8</span></div>
+        </div>
+        <div class="swatch-card">
+          <div class="swatch-sample" style="background:#f4ecd8;color:#3e3124;"><div class="aa">Aa 文</div><div class="line" style="background:#3e3124;"></div><div class="line short" style="background:#3e3124;"></div></div>
+          <div class="swatch-meta"><b>羊皮纸</b><span>#F4ECD8</span></div>
+        </div>
+        <div class="swatch-card">
+          <div class="swatch-sample" style="background:#fdf0dd;color:#4a3124;"><div class="aa">Aa 文</div><div class="line" style="background:#4a3124;"></div><div class="line short" style="background:#4a3124;"></div></div>
+          <div class="swatch-meta"><b>晨杏</b><span>#FDF0DD</span></div>
+        </div>
+        <div class="swatch-card">
+          <div class="swatch-sample" style="background:#e2ede3;color:#253b2f;"><div class="aa">Aa 文</div><div class="line" style="background:#253b2f;"></div><div class="line short" style="background:#253b2f;"></div></div>
+          <div class="swatch-meta"><b>青笺</b><span>#E2EDE3</span></div>
+        </div>
+        <div class="swatch-card">
+          <div class="swatch-sample" style="background:#e7eff4;color:#243442;"><div class="aa">Aa 文</div><div class="line" style="background:#243442;"></div><div class="line short" style="background:#243442;"></div></div>
+          <div class="swatch-meta"><b>雾蓝</b><span>#E7EFF4</span></div>
+        </div>
+        <div class="swatch-card">
+          <div class="swatch-sample" style="background:#14181e;color:#d3d9e2;"><div class="aa">Aa 文</div><div class="line" style="background:#d3d9e2;"></div><div class="line short" style="background:#d3d9e2;"></div></div>
+          <div class="swatch-meta"><b>夜读</b><span>#14181E</span></div>
+        </div>
+      </div>
+      <div class="chart-card">
+        <div class="chart-head"><b>一周阅读时长</b><span>MINUTES / DAY</span></div>
+        <div class="bars">
+          <div class="bar-wrap"><span class="bar-value">24</span><div class="bar" style="height:40%;"></div></div>
+          <div class="bar-wrap"><span class="bar-value">36</span><div class="bar b2" style="height:60%;"></div></div>
+          <div class="bar-wrap"><span class="bar-value">28</span><div class="bar b3" style="height:47%;"></div></div>
+          <div class="bar-wrap"><span class="bar-value">52</span><div class="bar b4" style="height:86%;"></div></div>
+          <div class="bar-wrap"><span class="bar-value">44</span><div class="bar b5" style="height:73%;"></div></div>
+          <div class="bar-wrap"><span class="bar-value">38</span><div class="bar b6" style="height:63%;"></div></div>
+          <div class="bar-wrap"><span class="bar-value">60</span><div class="bar b7" style="height:100%;"></div></div>
+        </div>
+        <div class="bar-labels"><span>周一</span><span>周二</span><span>周三</span><span>周四</span><span>周五</span><span>周六</span><span>周日</span></div>
+      </div>
+      <div class="palette-foot">
+        <p>页面中的黑色会映射为当前纸色的「墨色」，<br>彩色图表与标记也会保留适度的色彩。</p>
+        <p class="note">纸张会变，文字始终清晰。</p>
+      </div>
+    </div>
+    <div class="folio"><span>Honhsi PDF · 阅读示例</span><span class="num">03 — 05</span></div>
+  </section>
+
+  <!-- 04 · Focus -->
+  <section class="sheet focus">
+    <div class="pad">
+      <div class="running"><span><b>03</b> &nbsp; / &nbsp; 专注</span><span>LESS INTERFACE, MORE READING</span></div>
+      <h2>专注，是把页面<br>还给<em>文字</em>。</h2>
+      <p class="focus-deck">所有工具都应该在需要时出现，不需要时退到一旁。翻页、缩放、书签和纸色，都在触手可及的地方，却不会抢走目光。</p>
+      <div class="tip-list">
+        <div class="tip">
+          <div class="tip-no">01</div>
+          <div class="tip-copy"><b>收藏这一页</b><span>点击右上角的书签图标，或在键盘上按 B。再点一次即可取消收藏。</span></div>
+          <div class="key-group"><span class="key">B</span></div>
+        </div>
+        <div class="tip">
+          <div class="tip-no">02</div>
+          <div class="tip-copy"><b>找到舒服的大小</b><span>在工具栏切换「适合宽度」「适合页面」，或按住 Ctrl 滚动滚轮。</span></div>
+          <div class="key-group"><span class="key">Ctrl</span><span>+</span><span class="key">滚轮</span></div>
+        </div>
+        <div class="tip">
+          <div class="tip-no">03</div>
+          <div class="tip-copy"><b>换一种纸色</b><span>从调色板里挑一种喜欢的纸张，或选择「跟随 VS Code」让页面与编辑器同色。</span></div>
+          <div class="key-group"><span>右上角</span><span class="key">调色板</span></div>
+        </div>
+      </div>
+      <div class="focus-bottom">
+        <div class="checklist">
+          <h3>开始前，试试这三件事</h3>
+          <ul>
+            <li><span class="checkmark"></span><span>把这份示例翻到第 4 页，并收藏它。</span></li>
+            <li><span class="checkmark"></span><span>给书签改一个只有你懂的名字。</span></li>
+            <li><span class="checkmark"></span><span>切到「夜读」主题，再切回「跟随 VS Code」。</span></li>
+          </ul>
+        </div>
+        <div class="quote-card">
+          <p>“我们读过的每一页，<br>都会在某个时刻<br>重新照亮我们。”</p>
+          <small>READ SLOWLY · LIVE DEEPLY</small>
+        </div>
+      </div>
+    </div>
+    <div class="folio"><span>Honhsi PDF · 阅读示例</span><span class="num">04 — 05</span></div>
+  </section>
+
+  <!-- 05 · Closing -->
+  <section class="sheet closing">
+    <div class="pad">
+      <div class="running"><span><b>04</b> &nbsp; / &nbsp; 开始</span><span>YOUR NEXT PAGE STARTS HERE</span></div>
+      <div class="kicker">A QUIET PLACE FOR YOUR PDFS</div>
+      <h2>你的下一份 PDF，<br>从<em>这里</em>开始。</h2>
+      <p class="lead">示例读完了。现在，打开你自己的文档，试试书签、目录与纸色。所有阅读数据只保存在本机——没有账号，没有上传，没有打扰。</p>
+      <div class="steps">
+        <div class="step">
+          <b>01</b>
+          <h3>打开 PDF</h3>
+          <p>在资源管理器中双击 PDF，或从命令面板运行「Honhsi PDF: 打开 PDF 文件…」。</p>
+        </div>
+        <div class="step">
+          <b>02</b>
+          <h3>留下书签</h3>
+          <p>收藏重要的页面，重命名书签。下次打开文档时，Honhsi 会回到上次阅读的位置。</p>
+        </div>
+        <div class="step">
+          <b>03</b>
+          <h3>调到舒适</h3>
+          <p>切到最适合此刻的纸色与缩放。可以跟随 VS Code 主题，也可以让文档保持自己的风格。</p>
+        </div>
+      </div>
+      <div class="closing-quote">
+        <p>“愿每一次打开，都像翻开一本久违的书。”</p>
+        <small>HONHSI · PDF READER FOR VISUAL STUDIO CODE</small>
+      </div>
+    </div>
+    <div class="folio"><span>Honhsi PDF · 阅读示例</span><span class="num">05 — 05</span></div>
+  </section>
+
+</body>
+</html>

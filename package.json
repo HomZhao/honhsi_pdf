@@ -1,0 +1,147 @@
+{
+  "name": "honhsi-pdf",
+  "displayName": "Honhsi PDF",
+  "description": "在 VS Code 中舒适阅读 PDF：本地渲染、页内书签、文档目录、可自定义的纸张配色，并可跟随 VS Code 主题。",
+  "version": "0.0.1",
+  "publisher": "honhsi",
+  "license": "MIT",
+  "icon": "icon.png",
+  "engines": {
+    "vscode": "^1.150.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "pdf",
+    "reader",
+    "bookmark",
+    "theme",
+    "阅读器",
+    "书签"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onCustomEditor:honhsiPdf.reader",
+    "onCommand:honhsiPdf.openFile"
+  ],
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "honhsiPdf.reader",
+        "displayName": "PDF Reader",
+        "selector": [
+          {
+            "filenamePattern": "*.pdf"
+          }
+        ],
+        "priority": "default"
+      }
+    ],
+    "configurationDefaults": {
+      "workbench.editorAssociations": {
+        "*.pdf": "honhsiPdf.reader"
+      }
+    },
+    "commands": [
+      {
+        "command": "honhsiPdf.openFile",
+        "title": "打开 PDF 文件…",
+        "category": "Honhsi PDF",
+        "icon": "$(open-preview)"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "honhsiPdf.openFile"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "honhsiPdf.openFile",
+          "when": "resourceExtname == .pdf",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Honhsi PDF",
+      "properties": {
+        "honhsiPdf.theme": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "paper",
+            "sepia",
+            "warm",
+            "sage",
+            "mist",
+            "midnight"
+          ],
+          "enumDescriptions": [
+            "自动使用当前 VS Code 编辑器的背景色与前景色，主题切换时同步更新。",
+            "素白：干净的纸白与墨色，保留清爽的阅读感。",
+            "羊皮纸：温暖的米黄色纸张与深棕墨色。",
+            "晨杏：柔和的杏色纸张，适合长时间阅读。",
+            "青笺：低饱和的青绿色纸张与墨绿文字。",
+            "雾蓝：冷静的雾蓝色纸张与深蓝墨色。",
+            "夜读：深色纸张与柔和的浅色文字，适合夜间阅读。"
+          ],
+          "enumItemLabels": [
+            "跟随 VS Code",
+            "素白",
+            "羊皮纸",
+            "晨杏",
+            "青笺",
+            "雾蓝",
+            "夜读"
+          ],
+          "default": "auto",
+          "scope": "window",
+          "markdownDescription": "PDF 页面的纸张与文字配色。选择“跟随 VS Code”时，页面会自动适配当前编辑器主题；也可以随时点击阅读器右上角的调色板按钮切换。"
+        },
+        "honhsiPdf.defaultZoom": {
+          "type": "string",
+          "enum": [
+            "fit-width",
+            "fit-page"
+          ],
+          "enumItemLabels": [
+            "适合宽度",
+            "适合页面"
+          ],
+          "default": "fit-width",
+          "scope": "window",
+          "description": "首次打开某份 PDF 时的默认缩放方式。之后会记住该文档上次使用的缩放。"
+        },
+        "honhsiPdf.restoreLastPage": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "重新打开 PDF 时回到上次阅读的页码。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.webview.json",
+    "test": "vitest run",
+    "test:e2e": "node tests/e2e.mjs",
+    "check": "npm run typecheck && npm run test && npm run build",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --no-rewrite-relative-links"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/vscode": "~1.150.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "pdfjs-dist": "6.5.438",
+    "playwright-core": "^1.66.1",
+    "typescript": "~7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

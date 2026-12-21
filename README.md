@@ -1,0 +1,243 @@
+# Honhsi PDF · 沉浸式阅读
+
+<p align="center">
+  <img src="logo.svg" width="112" height="123" alt="Honhsi PDF 标志">
+</p>
+
+<p align="center">
+  在 VS Code 里安静、专注地阅读 PDF。<br>
+  记住重要的页面，把纸张调成此刻最舒服的颜色。
+</p>
+
+![Honhsi PDF 在 VS Code 中跟随浅色主题，侧栏显示两个书签](docs/screenshots/vscode-light-auto.png)
+
+> 上图来自真实的 VS Code 扩展开发宿主：浅色主题下选择「跟随 VS Code」，自动采用编辑器的底色与墨色；侧栏显示两枚书签，回到上次阅读的第 3 页。
+
+## 为什么是 Honhsi PDF
+
+Honhsi PDF 是一个完全在本地运行的 VS Code 自定义编辑器。它不依赖在线 PDF 服务，没有账号、遥测和网络请求：PDF.js 的渲染器、Worker、字体与 CMap 都已经打包进扩展，文档只在本机被读取和绘制。
+
+它把阅读 PDF 最常用的几件事做在一起：
+
+| 功能 | 你能做什么 |
+| --- | --- |
+| 舒适阅读 | 连续滚动、按宽度/整页/固定比例缩放、从 PDF 自带目录跳转、选中并复制文字（文本型 PDF） |
+| 页内书签 | 一键收藏当前页，自动从页面文字提取标题建议，在侧栏里重命名、跳转、删除并撤销误删；同一页只保留一枚书签 |
+| 记住进度 | 重新打开同一份 PDF 时回到上次阅读的页码与缩放方式 |
+| 文档主题 | 6 种纸张配色（素白、羊皮纸、晨杏、青笺、雾蓝、夜读）与「跟随 VS Code」；切换时页面正文、背景、彩色图表都会同步着色 |
+| 跟着编辑器走 | 「跟随 VS Code」读取当前编辑器主题的背景色与前景色，切换 VS Code 明暗主题时页面自动重绘，无需重开文档 |
+| 密码文档 | 遇到加密 PDF 时在阅读器内提示输入密码；密码只用于本次解锁，不保存、不上传 |
+| 小屏可用 | 窄窗口下工具栏自动收紧，侧栏改为可滑出的浮层，阅读区保持完整 |
+
+## 界面预览
+
+| 羊皮纸 + 书签 | 主题选择器 |
+| --- | --- |
+| ![羊皮纸主题与书签侧栏](docs/screenshots/hero-sepia.png) | ![主题选择器，包含跟随 VS Code 与六种纸色](docs/screenshots/theme-picker.png) |
+| **夜读主题** | **窄屏浮层侧栏** |
+| ![夜读主题，深色纸张配两枚书签](docs/screenshots/midnight-reading.png) | ![窄屏下的侧栏浮层](docs/screenshots/mobile-sidebar.png) |
+
+上面的预览来自阅读器本身（同一份真实 PDF 与同一份打包后的 Webview 代码），文档是随扩展提供的 [阅读示例.pdf](samples/阅读示例.pdf)。
+
+## 安装
+
+需要 **VS Code 1.150 或更高版本**。
+
+### 方式一：安装 VSIX（推荐）
+
+1. 取得项目根目录下的 `honhsi-pdf-0.1.0.vsix`。
+2. 在 VS Code 中打开扩展视图，点击右上角 `…` → **Install from VSIX…**，选择该文件；或者执行：
+
+   ```powershell
+   code --install-extension .\honhsi-pdf-0.1.0.vsix
+   ```
+
+3. 安装后直接双击任意 `.pdf` 文件即可打开。如果 PDF 已经用其他编辑器打开，关闭该标签页后再打开，或右键标签页选择 **Reopen Editor With… → Honhsi PDF Reader**。
+
+> 扩展为 `*.pdf` 提供了默认编辑器关联。如果你更习惯其他 PDF 编辑器，可以在「Reopen Editor With…」里改选，或在用户设置中修改 `workbench.editorAssociations`；Honhsi PDF 不会覆盖你已有的显式设置。
+>
+> 首次在一个全新的 VS Code 配置中安装后，建议在已打开的 VS Code 里重新打开一次 PDF。极少数「VS Code 尚未完成首次扩展扫描、就直接把 PDF 当作命令行文件参数冷启动」的场景会暂时显示 PDF 源码；关闭该标签页再打开，或右键标签页选择「Reopen Editor With… → Honhsi PDF Reader」即可。
+
+### 方式二：从源码运行
+
+```powershell
+npm install
+npm run build
+```
+
+用 VS Code 打开本目录，按 `F5` 启动 **Extension Development Host**，然后打开 [samples/阅读示例.pdf](samples/阅读示例.pdf) 即可体验。也可以运行 `npm run package` 重新生成 VSIX。
+
+## 使用指南
+
+### 打开 PDF
+
+- 在资源管理器中双击 PDF；
+- 或打开命令面板（`Ctrl+Shift+P`），运行 **Honhsi PDF: 打开 PDF 文件…**；
+- 也可在 VS Code 的「Open File」对话框（`Ctrl+O`）里选择 PDF。
+
+工具栏左侧显示文件名与全局面板开关；中间是翻页和缩放；右侧是书签开关与文档主题。
+
+### 书签
+
+- 点击右上角的**书签图标**，或在阅读区按 `B`：为当前页添加书签；再次点击/按下则移除当前页书签。
+- 新书签会自动取当前页面上方最醒目的一行文字作为标题（例如「色彩，是阅读的温度。」）；提不出文字时回退为「第 N 页」。
+- 点击提示条里的 **重命名**，或侧栏里的铅笔按钮，可修改标题；`Enter` 保存，`Esc` 取消。
+- 使用侧栏顶部的 **收藏当前页** 添加书签时，会直接进入标题编辑。
+- 删除书签后，提示条提供 **撤销**，可以恢复原来的标题与页码。
+- 书签按页码从前往后排好，当前页的书签会高亮；点击书签可立即跳转。
+- 每份 PDF 的每个页面只保留一枚书签。
+
+### 文档主题
+
+点击右上角的调色板按钮，选择：
+
+| 主题 | 纸张 | 墨色 | 适合 |
+| --- | --- | --- | --- |
+| 跟随 VS Code | 当前编辑器的背景色 | 当前编辑器的前景色 | 希望阅读器和编辑器融为一体 |
+| 素白 | `#fffdf8` | `#27241f` | 清爽、接近原稿的阅读 |
+| 羊皮纸 | `#f4ecd8` | `#3e3124` | 长时间阅读、温暖的书页感 |
+| 晨杏 | `#fdf0dd` | `#4a3124` | 柔和的暖色纸张 |
+| 青笺 | `#e2ede3` | `#253b2f` | 低饱和青绿，舒缓双眼 |
+| 雾蓝 | `#e7eff4` | `#243442` | 冷静的蓝灰色纸张 |
+| 夜读 | `#14181e` | `#d3d9e2` | 夜间或低光环境 |
+
+主题按钮左侧的圆点显示当前主题的主色：选择「跟随 VS Code」时，它读取 VS Code 的按钮/强调色（`--vscode-button-background`，读取不到时回退到 VS Code 默认蓝 `#0078d4`）；选择预设主题时，它显示该主题的纸张主色。切换编辑器主题或文档主题时，圆点会同步更新。
+
+「跟随 VS Code」是真正的动态模式：它读取 `--vscode-editor-background` 与 `--vscode-editor-foreground`，并在编辑器主题变更时自动更新页面和调色板里的预览色块。你也可以在 VS Code 设置里直接修改 `honhsiPdf.theme`。
+
+主题不只给白纸盖一层颜色：渲染完成后会把每个像素的亮度映射到「墨色 ↔ 纸张」之间，并保留约 30% 的原始色度，因此有底色的页面、插图、色块和图表会随纸色一起变化，而不是被一层纯色蒙版遮住。对色彩还原要求很高的校样场景，建议使用浅色主题或「跟随 VS Code」。
+
+### 翻页、目录与缩放
+
+- 上一页 / 下一页按钮，或 `Alt+←` / `Alt+→`（焦点在阅读区且不在输入框时）。
+- 在页码输入框输入数字后按 `Enter` 跳转；输入非数字会被过滤，超出范围的页码会给出提示并恢复为当前页。
+- 侧栏切换到 **目录** 标签可查看 PDF 内置大纲，支持多级缩进；点击条目跳转到对应页面。没有内置目录时会显示空状态提示。
+- 点击缩放百分比标签（如「适合宽度」）打开缩放菜单：**适合宽度**、**适合页面**，或 `50% / 75% / 100% / 125% / 150% / 200% / 300% / 400%`。
+- `+` / `−` 按钮按固定档位放大、缩小；在阅读区按住 `Ctrl`（macOS 为 `Cmd`）滚动滚轮也能缩放。
+- 调整缩放或开关侧栏时，阅读区会尽量保持当前阅读位置不跳动；PDF 页面为双语/混合尺寸时会按实际页面比例排版。
+
+### 阅读进度与恢复
+
+Honhsi PDF 会记住每份 PDF 上次所在的页码、缩放方式和缩放百分比；关闭标签页或重启窗口后重新打开同一份文档，会回到上次的位置。可以通过 `honhsiPdf.restoreLastPage` 关闭页码恢复。
+
+### 加密 PDF
+
+打开受密码保护的 PDF 时，阅读区会被一张本地解锁卡片接管：输入密码后解锁，密码错误会提示重试，也可以切换显示/隐藏密码。密码仅传给当前 PDF.js 实例，不会写入设置、书签或日志；关闭文档后即失效。
+
+### 快捷键速查
+
+| 操作 | 快捷键 / 手势 |
+| --- | --- |
+| 添加或移除当前页书签 | `B`（不在输入框内时） |
+| 上一页 / 下一页 | `Alt+←` / `Alt+→` |
+| 跳转页码 | 输入页码后 `Enter` |
+| 取消页码输入或书签编辑 | `Esc` |
+| 保存书签标题 | `Enter` |
+| 缩放 | 工具栏 `−` / `+`，或 `Ctrl` + 滚轮 |
+| 关闭弹出菜单 | `Esc` |
+| 关闭窄屏浮层侧栏 | `Esc` 或点击遮罩 |
+
+## 设置
+
+在 VS Code 设置中搜索「Honhsi PDF」，或编辑 `settings.json`：
+
+```json
+{
+  "honhsiPdf.theme": "auto",
+  "honhsiPdf.defaultZoom": "fit-width",
+  "honhsiPdf.restoreLastPage": true
+}
+```
+
+| 设置 | 可选值 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `honhsiPdf.theme` | `auto`、`paper`、`sepia`、`warm`、`sage`、`mist`、`midnight` | `auto` | 文档的纸张与墨色。在阅读器里切换主题会写回用户设置。 |
+| `honhsiPdf.defaultZoom` | `fit-width`、`fit-page` | `fit-width` | 尚未保存过阅读状态的文档首次打开时的缩放方式。 |
+| `honhsiPdf.restoreLastPage` | `true`、`false` | `true` | 重新打开 PDF 时是否回到上次的页码。关闭后仍会记住缩放方式。 |
+
+> 在单份文档里手动改过的缩放会覆盖 `defaultZoom`，并在之后记住；`defaultZoom` 只影响还没有阅读记录的新文档。
+
+## 数据与隐私
+
+- **PDF 内容不离开本机。** 渲染使用随扩展打包的 PDF.js Worker、CMap、标准字体、WASM 解码器与 ICC 配置；Webview 的 CSP 只允许加载扩展本地资源与当前打开的文档，不会请求 CDN 或远程服务。
+- **书签与阅读进度保存在本机 VS Code 配置目录。** 它们通过 `globalState` 保存，以文档的绝对 URI 为键：无论是否打开文件夹，书签都跟着这份 PDF 走。书签不会写入 PDF 文件本身，也不会自动同步到其他设备。
+- **主题偏好写入用户设置** `honhsiPdf.theme`（即 `settings.json`）。如果你启用了 VS Code Settings Sync，它会按 VS Code 的规则同步这一项设置；书签与进度不参与同步。
+- **密码不落盘。** 解锁密码只存在于当前 Webview 的内存中，不记录、不保存。
+- **没有遥测、账号或网络调用。**
+
+如果需要彻底清除数据，可在命令面板运行 **Developer: Open User Data Folder**，关闭 VS Code 后删除扩展的本地状态（或直接卸载扩展）；删除后书签无法恢复。
+
+## 已知边界
+
+- 书签与阅读进度以文件 URI 为键：**移动或重命名 PDF 后，原书签不会跟随**；重新收藏即可。
+- 极少数冷启动场景（全新的 VS Code 配置尚未扫描扩展时，直接把 PDF 作为命令行参数传入）可能先以纯文本编辑器打开；重新打开文件即可，后续启动会直接使用 Honhsi PDF Reader。
+- 暂不支持 PDF 搜索、批注/高亮写回、表单填写、数字签名验证、OCR 与云同步。
+- 扫描版 PDF 会按图像显示和着色，但其中没有可选取的文字。
+- 主题着色会改变整页的明暗与色相，不等同于原稿色彩管理；对色彩准确度敏感的审阅，请使用浅色预设或「跟随 VS Code」并在需要时切回其他编辑器核对原色。
+- 超大文档的页尺寸会先批量解析，再按视口附近懒渲染；数百页的复杂图纸可能需要更长首屏时间。
+- 书签仅支持单页粒度，不支持跨页选区或页内坐标。
+
+## 开发与测试
+
+### 工程结构
+
+```text
+src/
+  extension/              扩展宿主：自定义编辑器、消息协议校验、持久化、打开文件命令
+    editorProvider.ts
+    stateStore.ts          书签 / 阅读位置状态机（纯逻辑，可单测）
+    webviewHtml.ts         CSP 锁定的 Webview 外壳
+    extension.ts
+  shared/
+    protocol.ts            扩展宿主与 Webview 共享的消息和类型
+  webview/                浏览器端阅读器
+    main.ts                应用状态、渲染调度、交互与无障碍
+    theme.ts               纸色解析、对比度、逐像素双色调映射
+    readerUtils.ts         缩放档位、书签标题启发式、日期显示
+    icons.ts / dom.ts
+    styles.css             VS Code 变量驱动的界面样式、PDF.js 文字层、响应式布局
+dist/                      构建产物（随 VSIX 发布）：扩展、Webview、Worker、CMap、字体、WASM
+samples/                   可直接打开的示例 PDF
+tests/                     47 个单元测试、10 组浏览器端到端场景、测试夹具
+scripts/                   示例 PDF 与图标生成工具
+docs/screenshots/          README 使用的产品截图
+```
+
+### 常用命令
+
+```powershell
+npm install              # 安装开发依赖
+npm run build            # esbuild：扩展 + Webview + CSS + PDF.js 运行时资源
+npm run typecheck        # 分别检查扩展宿主与 Webview（含严格模式）
+npm test                 # Vitest：47 个单元测试（状态存储、主题映射、工具函数）
+npm run test:e2e         # Playwright 驱动本机 Edge 跑 10 组真实浏览器场景
+npm run check            # typecheck + unit tests + build
+npm run package          # 构建并生成 honhsi-pdf-0.1.0.vsix
+```
+
+端到端测试需要本机有 Microsoft Edge（Chromium）；也可用 `HONHSI_EDGE` 指向其他 Chromium 浏览器的可执行文件。测试脚本会在本机临时端口启动一个静态服务器，并直接加载 `dist/` 与真实 PDF 夹具，覆盖：
+
+1. PDF 加载、画布渲染、可选择文字层与无障碍工具栏状态；
+2. 按钮、页码输入、非法输入与键盘翻页；
+3. 书签的添加、自动标题、行内重命名、取消编辑、重载持久化、跳转、删除与撤销；
+4. 纸色切换后的像素结果、彩色内容保留、跟随宿主主题变化与显式主题持久化；
+5. 适合宽度 / 适合页面 / 固定比例 / `Ctrl+滚轮`、侧栏伸缩时的锚点保持与缩放持久化；
+6. 嵌套 PDF 目录的加载与跳转；
+7. 加密 PDF 的错误密码、正确密码解锁与密码不残留；
+8. 损坏 PDF 的错误态、重试与「选择其他文件」；
+9. 无目录单页 PDF 的空状态与单页保护；
+10. 480px 窄屏布局无溢出、浮层侧栏与 `Esc` 关闭。
+
+### 实现要点
+
+- **自定义只读编辑器**：`CustomReadonlyEditorProvider` 为 `*.pdf` 提供 `honhsiPdf.reader`；Webview 只发送意图消息（如 `addBookmark`、`setTheme`、`saveView`），所有校验、持久化与配置写入都由扩展宿主完成。
+- **共享协议**：`src/shared/protocol.ts` 中的判别联合约束两端消息；扩展宿主对未知/畸形消息做防御式校验，状态存储对损坏的持久化数据做清洗。
+- **按序持久化**：`ReaderStateStore` 在内存中同步变更、将快照按顺序排队写入 `Memento`；一次磁盘写入失败不会阻塞后续写入。
+- **本地渲染与懒加载**：每个页容器先以正确宽高占位；`IntersectionObserver` 只栅格化视口前后 900px 内的页面，取消过期渲染任务，离开视口的页面释放画布与文字层。
+- **PDF.js 6.5**（`pdfjs-dist` 6.5.438）：使用 `legacy` 构建；打包 Worker、169 个 CMap、标准字体、WASM 解码器与 ICC 文件，字体/中文映射/特殊图像均无需联网。
+- **主题映射**：先用白底绘制页面，再对整页 RGBA 做亮度到「墨色 ↔ 纸张」的插值；保留 30% 原色度，使图表与高亮在深浅主题中都可辨认。
+- **无障碍**：语义化工具栏与标签页、`aria-pressed` / `aria-checked` / `aria-current` 状态、焦点可见样式、菜单方向键导航、`prefers-reduced-motion` 支持；正文保留 PDF.js 文字层，支持原生选择和复制。
+
+## 许可
+
+本扩展的源代码以 [MIT License](LICENSE) 发布。阅读器内置的 [PDF.js](licenses/pdfjs-LICENSE.txt)（Apache License 2.0）及其随附的 CMap、字体、WASM 解码器、ICC 配置受各自许可证保护，许可证文件随 `dist/` 一并分发。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

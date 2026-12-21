@@ -1,0 +1,1010 @@
+import assert from 'node:assert/strict';
+import { createReadStream, existsSync, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DIST = path.join(ROOT, 'dist');
+const EDGE = process.env.HONHSI_EDGE || 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+const BAIL = process.env.HONHSI_E2E_BAIL === '1';
+
+const MIME = {
+  '.bcmap': 'application/octet-stream',
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.icc': 'application/octet-stream',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.pdf': 'application/pdf',
+  '.pfb': 'application/octet-stream',
+  '.svg': 'image/svg+xml',
+  '.ttf': 'font/ttf',
+  '.wasm': 'application/wasm',
+  '.woff2': 'font/woff2',
+};
+
+function sendFile(request, response, absolutePath, contentType) {
+  let stats;
+  try {
+    stats = statSync(absolutePath);
+    if (!stats.isFile()) {
+      throw new Error('not a file');
+    }
+  } catch {
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('Not found');
+    return;
+  }
+  const range = request.headers.range;
+  if (range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (match) {
+      const start = match[1] ? Number(match[1]) : null;
+      const end = match[2] ? Number(match[2]) : null;
+      let from = start ?? 0;
+      let to = end ?? stats.size - 1;
+      if (start === null && end !== null) {
+        from = Math.max(0, stats.size - end);
+        to = stats.size - 1;
+      }
+      from = Math.max(0, Math.min(from, stats.size - 1));
+      to = Math.max(from, Math.min(to, stats.size - 1));
+      response.writeHead(206, {
+        'Accept-Ranges': 'bytes',
+        'Content-Type': contentType,
+        'Content-Length': String(to - from + 1),
+        'Content-Range': `bytes ${from}-${to}/${stats.size}`,
+        'Cache-Control': 'no-store',
+      });
+      if (request.method === 'HEAD') {
+        response.end();
+      } else {
+        createReadStream(absolutePath, { start: from, end: to }).pipe(response);
+      }
+      return;
+    }
+  }
+  response.writeHead(200, {
+    'Accept-Ranges': 'bytes',
+    'Content-Type': contentType,
+    'Content-Length': String(stats.size),
+    'Cache-Control': 'no-store',
+  });
+  if (request.method === 'HEAD') {
+    response.end();
+  } else {
+    createReadStream(absolutePath).pipe(response);
+  }
+}
+
+function resolveUnder(base, relativePath) {
+  const resolved = path.resolve(base, relativePath);
+  const normalizedBase = path.resolve(base) + path.sep;
+  return resolved.startsWith(normalizedBase) ? resolved : null;
+}
+
+const fixtureFiles = new Map([
+  ['阅读示例.pdf', path.join(ROOT, 'samples', '阅读示例.pdf')],
+  ['protected.pdf', path.join(ROOT, 'tests', 'fixtures', 'protected.pdf')],
+  ['broken.pdf', path.join(ROOT, 'tests', 'fixtures', 'broken.pdf')],
+  ['plain.pdf', path.join(ROOT, 'tests', 'fixtures', 'plain.pdf')],
+]);
+
+const server = http.createServer((request, response) => {
+  const url = new URL(request.url || '/', 'http://127.0.0.1');
+  if (url.pathname === '/favicon.ico') {
+    response.writeHead(204);
+    response.end();
+    return;
+  }
+  if (url.pathname === '/' || url.pathname === '/index.html') {
+    sendFile(request, response, path.join(ROOT, 'tests', 'harness', 'index.html'), MIME['.html']);
+    return;
+  }
+  if (url.pathname === '/tests/harness/host-mock.js') {
+    sendFile(request, response, path.join(ROOT, 'tests', 'harness', 'host-mock.js'), MIME['.js']);
+    return;
+  }
+  if (url.pathname.startsWith('/dist/')) {
+    const relativePath = decodeURIComponent(url.pathname.slice('/dist/'.length));
+    const target = resolveUnder(DIST, relativePath);
+    if (!target) {
+      response.writeHead(403);
+      response.end('Forbidden');
+      return;
+    }
+    sendFile(request, response, target, MIME[path.extname(target).toLowerCase()] || 'application/octet-stream');
+    return;
+  }
+  if (url.pathname.startsWith('/files/')) {
+    const name = decodeURIComponent(url.pathname.slice('/files/'.length));
+    const target = fixtureFiles.get(name);
+    if (!target) {
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      response.end('No such fixture');
+      return;
+    }
+    sendFile(request, response, target, MIME['.pdf']);
+    return;
+  }
+  response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  response.end('Not found');
+});
+
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const BASE = `http://127.0.0.1:${server.address().port}`;
+
+if (!existsSync(EDGE)) {
+  throw new Error(`Edge was not found at ${EDGE}. Set HONHSI_EDGE to a Chromium-based browser path.`);
+}
+if (!existsSync(path.join(DIST, 'webview.js')) || !existsSync(path.join(DIST, 'pdf.worker.min.mjs'))) {
+  throw new Error('dist/ is incomplete. Run "npm run build" before the E2E suite.');
+}
+
+const browser = await chromium.launch({
+  executablePath: EDGE,
+  headless: true,
+  args: ['--no-sandbox', '--disable-gpu', '--hide-scrollbars'],
+});
+
+const tests = [];
+function test(name, fn) {
+  tests.push({ name, fn });
+}
+
+function readerUrl(params = {}) {
+  const search = new URLSearchParams();
+  search.set('file', '阅读示例.pdf');
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) {
+      search.set(key, String(value));
+    }
+  }
+  return `${BASE}/?${search.toString()}`;
+}
+
+function watchPage(page) {
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
+  page.on('console', (message) => {
+    if (message.type() === 'error') {
+      errors.push(`console.error: ${message.text()}`);
+    }
+  });
+  return errors;
+}
+
+async function newPage(context) {
+  const page = await context.newPage();
+  const errors = watchPage(page);
+  return { page, errors };
+}
+
+async function gotoReader(page, params = {}) {
+  await page.goto(readerUrl(params), { waitUntil: 'domcontentloaded' });
+}
+
+async function waitForReady(page, expectedPage = null) {
+  await page.waitForSelector('#app[data-ready="true"]', { timeout: 25_000 });
+  await page.waitForFunction(
+    (pageNumber) => {
+      const selector =
+        pageNumber === null
+          ? '.pdf-page[data-rendered="true"] canvas'
+          : `.pdf-page[data-page="${pageNumber}"][data-rendered="true"] canvas`;
+      return Boolean(document.querySelector(selector));
+    },
+    expectedPage,
+    { timeout: 25_000 },
+  );
+}
+
+async function openReader(context, params = {}) {
+  const { page, errors } = await newPage(context);
+  await gotoReader(page, params);
+  await waitForReady(page);
+  return { page, errors };
+}
+
+async function waitForCurrentPage(page, number) {
+  await page.waitForFunction(
+    (expected) => document.querySelector('#app')?.dataset.currentPage === String(expected),
+    number,
+    { timeout: 8000 },
+  );
+}
+
+async function waitForToast(page, text) {
+  await page.waitForFunction(
+    (expected) => document.querySelector('.toast-message')?.textContent?.includes(expected),
+    text,
+    { timeout: 6000 },
+  );
+}
+
+async function cornerPixel(page, pageNumber = 1) {
+  return page.evaluate((number) => {
+    const canvas = document.querySelector(`.pdf-page[data-page="${number}"] canvas`);
+    if (!(canvas instanceof HTMLCanvasElement)) {
+      return null;
+    }
+    return Array.from(canvas.getContext('2d').getImageData(4, 4, 1, 1).data);
+  }, pageNumber);
+}
+
+async function waitForCorner(page, expected, pageNumber = 1) {
+  await page.waitForFunction(
+    ({ number, rgb }) => {
+      const pageEl = document.querySelector(`.pdf-page[data-page="${number}"]`);
+      const canvas = pageEl?.querySelector('canvas');
+      if (!(canvas instanceof HTMLCanvasElement) || pageEl.dataset.rendered !== 'true') {
+        return false;
+      }
+      const pixel = canvas.getContext('2d').getImageData(4, 4, 1, 1).data;
+      return rgb.every((channel, index) => Math.abs(pixel[index] - channel) <= 2);
+    },
+    { number: pageNumber, rgb: expected },
+    { timeout: 15_000 },
+  );
+}
+
+async function openZoomMenu(page) {
+  await page.click('#zoom-menu-btn');
+  await page.waitForSelector('#zoom-menu:not([hidden])');
+}
+
+async function chooseZoomMode(page, label) {
+  await openZoomMenu(page);
+  await page.locator('.zoom-option', { hasText: label }).click();
+}
+
+async function openThemeMenu(page) {
+  await page.click('#theme-btn');
+  await page.waitForSelector('#theme-menu:not([hidden])');
+}
+
+async function chooseTheme(page, themeId) {
+  await openThemeMenu(page);
+  await page.click(`.theme-option[data-theme-id="${themeId}"]`);
+  await page.waitForSelector('#theme-menu', { state: 'hidden' });
+}
+
+async function waitForHost(page, predicate, argument = undefined) {
+  await page.waitForFunction(predicate, argument, { timeout: 6000 });
+}
+
+async function waitForSavedView(page, expected) {
+  await page.waitForFunction(
+    (view) =>
+      window.__host.view.page === view.page &&
+      window.__host.view.zoomMode === view.zoomMode,
+    expected,
+    { timeout: 6000 },
+  );
+}
+
+async function blurPageInput(page) {
+  await page.locator('#page-input').press('Escape');
+}
+
+async function themeDotColor(page) {
+  return page.locator('#theme-dot').evaluate((node) => getComputedStyle(node).backgroundColor);
+}
+
+async function waitForThemeDotColor(page, expected) {
+  await page.waitForFunction(
+    (rgb) => getComputedStyle(document.querySelector('#theme-dot')).backgroundColor === rgb,
+    expected,
+    { timeout: 3000 },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 01 · Initial load, rendering, text layer, theme variables
+// ---------------------------------------------------------------------------
+
+test('loads a PDF, renders pages, and exposes accessible toolbar state', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+  assert.equal(await page.locator('.pdf-page').count(), 5);
+  assert.equal(await page.locator('#doc-name').textContent(), '阅读示例.pdf');
+  assert.equal(await page.title(), '阅读示例.pdf · Honhsi PDF');
+  assert.equal(await page.getAttribute('.brand', 'aria-label'), 'Honhsi PDF');
+  const brandLogo = await page.evaluate(() => {
+    const image = document.querySelector('.brand-logo');
+    return image instanceof HTMLImageElement
+      ? { loaded: image.complete && image.naturalWidth > 0, src: image.getAttribute('src') }
+      : null;
+  });
+  assert.equal(brandLogo?.loaded, true, 'the honhsi logo should load in the toolbar');
+  assert.match(brandLogo?.src ?? '', /logo\.svg/);
+  const brandBackdrop = await page.locator('.brand-badge').evaluate((node) => {
+    const style = getComputedStyle(node);
+    return { color: style.backgroundColor, image: style.backgroundImage };
+  });
+  assert.deepEqual(brandBackdrop, { color: 'rgba(0, 0, 0, 0)', image: 'none' });
+  assert.equal(await page.inputValue('#page-input'), '1');
+  assert.equal((await page.locator('#page-total').textContent())?.trim(), '/ 5');
+  assert.equal(await page.isDisabled('#prev-page'), true);
+  assert.equal(await page.isDisabled('#next-page'), false);
+  assert.equal(await page.getAttribute('#app', 'data-theme'), 'auto');
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '1');
+  assert.equal(await themeDotColor(page), 'rgb(0, 122, 204)', 'auto dots use the VS Code accent color');
+  assert.equal(await page.getAttribute('#theme-btn', 'aria-expanded'), 'false');
+  assert.equal(await page.locator('#state-layer').isVisible(), false);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] canvas').count(), 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .textLayer span').count() > 8, true);
+
+  const corner = await cornerPixel(page, 1);
+  // The cover has a warm off-white printed background, so it maps slightly above
+  // the pure #1e1e1e paper while still reading as a dark page.
+  assert.equal(corner[3], 255);
+  assert.ok(corner[0] < 70 && corner[1] < 70 && corner[2] < 70, `cover should be dark, got ${corner}`);
+  const ink = await page.locator('#app').evaluate((node) => node.style.getPropertyValue('--ink').trim());
+  assert.equal(ink, 'rgb(212, 212, 212)');
+
+  const textGeometry = await page.evaluate(() => {
+    const pageEl = document.querySelector('.pdf-page[data-page="1"]');
+    const layer = pageEl.querySelector('.textLayer');
+    const spans = [...layer.querySelectorAll('span')];
+    const pageRect = pageEl.getBoundingClientRect();
+    const layerRect = layer.getBoundingClientRect();
+    return {
+      spanCount: spans.length,
+      layerWidth: Math.round(layerRect.width),
+      pageWidth: Math.round(pageRect.width),
+      layerHeight: Math.round(layerRect.height),
+      pageHeight: Math.round(pageRect.height),
+      someVisibleText: spans.some((span) => {
+        const rect = span.getBoundingClientRect();
+        return rect.width > 1 && rect.height > 1;
+      }),
+    };
+  });
+  assert.equal(textGeometry.someVisibleText, true);
+  assert.ok(Math.abs(textGeometry.layerWidth - textGeometry.pageWidth) <= 2, JSON.stringify(textGeometry));
+  assert.ok(Math.abs(textGeometry.layerHeight - textGeometry.pageHeight) <= 2, JSON.stringify(textGeometry));
+
+  // The transparent text layer really participates in native selection.
+  const selection = await page.evaluate(() => {
+    const layer = document.querySelector('.pdf-page[data-page="1"] .textLayer');
+    const range = document.createRange();
+    range.selectNodeContents(layer);
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return selection.toString().replace(/\s+/g, '');
+  });
+  assert.ok(selection.length > 10, 'selecting the text layer should produce copied text');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 02 · Page navigation and input validation
+// ---------------------------------------------------------------------------
+
+test('navigates with buttons, the page field, and keyboard shortcuts', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+
+  await page.click('#next-page');
+  await waitForCurrentPage(page, 2);
+  await page.click('#next-page');
+  await waitForCurrentPage(page, 3);
+
+  await page.fill('#page-input', '5');
+  await page.press('#page-input', 'Enter');
+  await waitForCurrentPage(page, 5);
+  assert.equal(await page.inputValue('#page-input'), '5');
+  assert.equal(await page.isDisabled('#next-page'), true);
+  assert.equal(await page.isDisabled('#prev-page'), false);
+  await waitForReady(page, 5);
+
+  await page.fill('#page-input', '9');
+  await page.press('#page-input', 'Enter');
+  await waitForToast(page, '1–5');
+  await waitForCurrentPage(page, 5);
+  assert.equal(await page.inputValue('#page-input'), '5');
+  await page.locator('.toast-dismiss').click();
+
+  await page.fill('#page-input', '4');
+  await page.press('#page-input', 'Enter');
+  await waitForCurrentPage(page, 4);
+  await blurPageInput(page);
+  await page.keyboard.press('Alt+ArrowLeft');
+  await waitForCurrentPage(page, 3);
+  await waitForReady(page, 3);
+  await page.keyboard.press('Alt+ArrowRight');
+  await waitForCurrentPage(page, 4);
+
+  // Non-digits are stripped rather than treated as a page number.
+  await page.fill('#page-input', '2x');
+  assert.equal(await page.inputValue('#page-input'), '2');
+  await page.press('#page-input', 'Enter');
+  await waitForCurrentPage(page, 2);
+  await waitForReady(page, 2);
+  const scrollTop = await page.locator('#viewer').evaluate((node) => node.scrollTop);
+  assert.ok(scrollTop > 200, `expected the viewer to scroll to page 2, got ${scrollTop}`);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 03 · Bookmarks: add, undo, rename, persistence, jump, delete
+// ---------------------------------------------------------------------------
+
+test('bookmarks can be added, renamed, persisted, revisited, deleted, and undone', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'light' });
+
+  await page.fill('#page-input', '2');
+  await page.press('#page-input', 'Enter');
+  await waitForCurrentPage(page, 2);
+  await blurPageInput(page);
+  await page.keyboard.press('b');
+  await waitForHost(page, () => window.__host.bookmarks.length === 1);
+  await waitForToast(page, '已添加书签');
+  assert.equal(await page.locator('.bookmark-item').count(), 1);
+  const first = await page.evaluate(() => window.__host.bookmarks[0]);
+  assert.equal(first.page, 2);
+  assert.equal(first.title.length > 0, true);
+  assert.equal(await page.locator('.bookmark-title').textContent(), first.title);
+  assert.equal(await page.getAttribute('#bookmark-toggle', 'aria-pressed'), 'true');
+  assert.equal(await page.locator('#bookmark-toggle.is-active').count(), 1);
+
+  // Typing inside the rename field (including the "b" shortcut letter) must not toggle bookmarks.
+  await page.locator('.toast-action').click();
+  await page.waitForSelector('.bookmark-edit-input');
+  assert.equal(await page.inputValue('.bookmark-edit-input'), first.title);
+  await page.keyboard.press('End');
+  await page.keyboard.type('b');
+  assert.equal(await page.locator('.pdf-page').count(), 5);
+  await waitForHost(page, () => window.__host.bookmarks.length === 1);
+
+  await page.fill('.bookmark-edit-input', '01 · 阅读的安静');
+  await page.press('.bookmark-edit-input', 'Enter');
+  await waitForHost(page, () => window.__host.bookmarks[0]?.title === '01 · 阅读的安静');
+  await page.waitForSelector('.bookmark-edit-input', { state: 'detached' });
+  assert.equal(await page.locator('.bookmark-title').textContent(), '01 · 阅读的安静');
+
+  // Add a second bookmark through the sidebar flow, which opens the inline editor directly.
+  await page.fill('#page-input', '4');
+  await page.press('#page-input', 'Enter');
+  await waitForCurrentPage(page, 4);
+  await page.locator('#add-bookmark-btn').click();
+  await page.waitForSelector('.bookmark-edit-input');
+  await page.fill('.bookmark-edit-input', '重点：开始阅读的三件事');
+  await page.press('.bookmark-edit-input', 'Enter');
+  await waitForHost(page, () => window.__host.bookmarks.length === 2);
+  await page.waitForFunction(
+    () => [...document.querySelectorAll('.bookmark-title')].some((node) => node.textContent === '重点：开始阅读的三件事'),
+  );
+  const pages = await page.locator('.bookmark-item .page-chip-num').allTextContents();
+  assert.deepEqual(pages, ['2', '4']);
+  assert.equal(await page.locator('.bookmark-item.is-current .bookmark-title').textContent(), '重点：开始阅读的三件事');
+
+  // Escape cancels an edit without changing the title.
+  await page.locator('#add-bookmark-btn').click();
+  await page.waitForSelector('.bookmark-edit-input');
+  await page.fill('.bookmark-edit-input', '不应保存这个标题');
+  await page.press('.bookmark-edit-input', 'Escape');
+  await page.waitForSelector('.bookmark-edit-input', { state: 'detached' });
+  assert.equal(await page.locator('.bookmark-title').nth(1).textContent(), '重点：开始阅读的三件事');
+  assert.equal(await page.evaluate(() => window.__host.bookmarks[1].title), '重点：开始阅读的三件事');
+
+  // Reading position and zoom are saved after a short debounce and restored on reload.
+  await page.waitForFunction(
+    () => window.__host.view.page === 4 && window.__host.view.zoomMode === 'fit-width',
+    null,
+    { timeout: 6000 },
+  );
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await waitForReady(page, 4);
+  await waitForCurrentPage(page, 4);
+  assert.equal(await page.locator('.bookmark-item').count(), 2);
+  assert.deepEqual(await page.locator('.bookmark-title').allTextContents(), [
+    '01 · 阅读的安静',
+    '重点：开始阅读的三件事',
+  ]);
+  assert.equal(await page.getAttribute('#bookmark-toggle', 'aria-pressed'), 'true');
+  assert.equal(await page.locator('#bookmark-toggle.is-active').count(), 1);
+  assert.equal(await page.locator('#add-bookmark-btn').textContent(), '编辑当前页书签');
+
+  // Jumping through a bookmark updates the page indicator and scroll position.
+  await page.locator('.bookmark-link').first().click();
+  await waitForCurrentPage(page, 2);
+  await waitForReady(page, 2);
+  assert.equal(await page.locator('.bookmark-item.is-current .bookmark-title').textContent(), '01 · 阅读的安静');
+  assert.equal(await page.getAttribute('.bookmark-link >> nth=0', 'aria-current'), 'page');
+
+  // B on a bookmarked page removes it; the toast action restores the exact same bookmark.
+  await page.locator('.bookmark-link').first().click();
+  await waitForCurrentPage(page, 2);
+  await page.locator('#bookmark-toggle').click();
+  await waitForHost(page, () => window.__host.bookmarks.length === 1);
+  await waitForToast(page, '已删除书签');
+  assert.equal(await page.locator('.bookmark-item').count(), 1);
+  assert.equal(await page.getAttribute('#bookmark-toggle', 'aria-pressed'), 'false');
+  const removedId = first.id;
+  await page.locator('.toast-action').click();
+  await waitForHost(page, () => window.__host.bookmarks.length === 2);
+  await page.waitForFunction(
+    (id) => [...document.querySelectorAll('.bookmark-item')].some((node) => node.dataset.bookmarkId === id),
+    removedId,
+  );
+  assert.equal(await page.locator('.bookmark-item').count(), 2);
+
+  // Delete via the hover action and undo once more.
+  const secondItem = page.locator('.bookmark-item').nth(1);
+  await secondItem.hover();
+  await secondItem.locator('.bookmark-action.delete').click();
+  await waitForHost(page, () => window.__host.bookmarks.length === 1);
+  await waitForToast(page, '已删除书签 · 第 4 页');
+  await page.locator('.toast-action').click();
+  await waitForHost(page, () => window.__host.bookmarks.length === 2);
+  await page.waitForFunction(() => document.querySelectorAll('.bookmark-item').length === 2);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 04 · Themes: presets, pixel tinting, auto-follow, persistence
+// ---------------------------------------------------------------------------
+
+test('theme picker retints the page, tracks VS Code in auto mode, and persists', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  // A blank page is pure white, so its corner reveals the exact resolved paper color.
+  const { page, errors } = await openReader(context, { file: 'plain.pdf', kind: 'light' });
+  assert.deepEqual(await cornerPixel(page, 1), [255, 255, 255, 255]);
+  assert.equal(await themeDotColor(page), 'rgb(0, 122, 204)', 'auto uses VS Code button.background');
+
+  await openThemeMenu(page);
+  assert.equal(await page.locator('.theme-option').count(), 7);
+  assert.equal(await page.locator('.theme-option[aria-checked="true"]').getAttribute('data-theme-id'), 'auto');
+  assert.equal(await page.locator('.theme-option[data-theme-id="auto"] .auto-tag').textContent(), '自动');
+  await page.locator('.theme-option[data-theme-id="sepia"]').click();
+  await page.waitForSelector('#theme-menu', { state: 'hidden' });
+  assert.equal(await page.getAttribute('#app', 'data-theme'), 'sepia');
+  assert.equal((await page.locator('#theme-label').textContent())?.trim(), '羊皮纸');
+  await waitForThemeDotColor(page, 'rgb(244, 236, 216)');
+  const paper = await page.locator('#app').evaluate((node) => node.style.getPropertyValue('--paper').trim());
+  assert.equal(paper, 'rgb(244, 236, 216)');
+  await waitForCorner(page, [244, 236, 216], 1);
+  assert.equal(await page.evaluate(() => window.__host.settings.theme), 'sepia');
+
+  await chooseTheme(page, 'midnight');
+  await waitForCorner(page, [20, 24, 30], 1);
+  assert.equal(await page.getAttribute('#app', 'data-theme'), 'midnight');
+  await waitForThemeDotColor(page, 'rgb(20, 24, 30)');
+  const darkInk = await page.locator('#app').evaluate((node) => node.style.getPropertyValue('--ink').trim());
+  assert.equal(darkInk, 'rgb(211, 217, 226)');
+  const darkStage = await page.locator('#app').evaluate((node) => node.style.getPropertyValue('--viewer-stage').trim());
+  assert.match(darkStage, /^#[0-9a-f]{6}$/);
+
+  await chooseTheme(page, 'auto');
+  await waitForCorner(page, [255, 255, 255], 1);
+  assert.equal(await page.getAttribute('#app', 'data-theme'), 'auto');
+  assert.equal((await page.locator('#theme-label').textContent())?.trim(), '跟随 VS Code');
+  await waitForThemeDotColor(page, 'rgb(0, 122, 204)');
+
+  // Simulate VS Code switching from a light theme to a customized dark theme.
+  await page.evaluate(() => window.__host.setHostTheme('dark', '#202833', '#e4e8ef', true));
+  await page.waitForFunction(
+    () => document.querySelector('#app').style.getPropertyValue('--paper').trim() === 'rgb(32, 40, 51)',
+    null,
+    { timeout: 5000 },
+  );
+  await waitForCorner(page, [32, 40, 51], 1);
+  assert.equal(await page.getAttribute('#app', 'data-theme'), 'auto');
+  await waitForThemeDotColor(page, 'rgb(0, 122, 204)');
+  const inkAfter = await page.locator('#app').evaluate((node) => node.style.getPropertyValue('--ink').trim());
+  assert.equal(inkAfter, 'rgb(228, 232, 239)');
+  await openThemeMenu(page);
+  assert.equal(await page.locator('.theme-option[data-theme-id="auto"] .theme-desc').textContent(), '随编辑器主题自动切换 · 当前深色');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#theme-menu', { state: 'hidden' });
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'theme-btn');
+
+  // Another host change (light with custom colors) also flows through automatically.
+  await page.evaluate(() => window.__host.setHostTheme('light', '#faf7f2', '#2b2b2b', true));
+  await waitForCorner(page, [250, 247, 242], 1);
+  const paperLight = await page.locator('#app').evaluate((node) => node.style.getPropertyValue('--paper').trim());
+  assert.equal(paperLight, 'rgb(250, 247, 242)');
+
+  // Explicit choice persists across reloads; auto-follow is not applied over it.
+  await chooseTheme(page, 'warm');
+  await waitForCorner(page, [253, 240, 221], 1);
+  await waitForThemeDotColor(page, 'rgb(253, 240, 221)');
+  await page.waitForFunction(() => window.__host.settings.theme === 'warm');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await waitForReady(page, 1);
+  await waitForCorner(page, [253, 240, 221], 1);
+  assert.equal(await page.getAttribute('#app', 'data-theme'), 'warm');
+  assert.equal((await page.locator('#theme-label').textContent())?.trim(), '晨杏');
+  await waitForThemeDotColor(page, 'rgb(253, 240, 221)');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 05 · Zoom controls, fit modes, wheel zoom, sidebar relayout, saved view
+// ---------------------------------------------------------------------------
+
+test('zoom modes resize pages, preserve the reading position, and are remembered', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+
+  const metrics = () =>
+    page.evaluate(() => {
+      const viewer = document.querySelector('#viewer');
+      const firstPage = document.querySelector('.pdf-page[data-page="1"]');
+      const current = document.querySelector('.pdf-page[data-page="3"]');
+      const gutter = Math.round(Math.min(64, Math.max(16, (viewer.clientWidth || 900) * 0.045)));
+      return {
+        viewerWidth: viewer.clientWidth,
+        viewerHeight: viewer.clientHeight,
+        firstWidth: firstPage.getBoundingClientRect().width,
+        firstHeight: firstPage.getBoundingClientRect().height,
+        thirdWidth: current?.getBoundingClientRect().width ?? 0,
+        thirdTop: current?.offsetTop ?? 0,
+        scrollTop: viewer.scrollTop,
+        gutter,
+      };
+    });
+
+  let m = await metrics();
+  assert.equal((await page.locator('#zoom-label').textContent())?.trim(), '适合宽度');
+  assert.ok(Math.abs(m.firstWidth - (m.viewerWidth - 2 * m.gutter)) <= 2, JSON.stringify(m));
+
+  await page.fill('#page-input', '3');
+  await page.press('#page-input', 'Enter');
+  await waitForCurrentPage(page, 3);
+  await waitForReady(page, 3);
+  await openZoomMenu(page);
+  assert.equal(await page.locator('.zoom-option').count(), 2);
+  assert.equal(await page.locator('.zoom-chip').count(), 8);
+  await page.locator('.zoom-option', { hasText: '适合页面' }).click();
+  await page.waitForSelector('#zoom-menu', { state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '适合页面');
+  assert.equal(await page.getAttribute('#app', 'data-zoom-mode'), 'fit-page');
+  await waitForReady(page, 3);
+  m = await metrics();
+  assert.ok(m.firstHeight <= m.viewerHeight - 30, JSON.stringify(m));
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '3');
+  await waitForSavedView(page, { page: 3, zoomMode: 'fit-page' });
+
+  await openZoomMenu(page);
+  await page.locator('.zoom-chip[data-zoom-percent="150"]').click();
+  await page.waitForSelector('#zoom-menu', { state: 'hidden' });
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '150%', null, { timeout: 4000 });
+  await waitForReady(page, 3);
+  const fitPageWidth = m.firstWidth;
+  m = await metrics();
+  assert.ok(m.firstWidth > fitPageWidth, '150% should be wider than fit-page on this viewport');
+  assert.equal(await page.getAttribute('#app', 'data-zoom-mode'), 'custom');
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '3');
+  await waitForSavedView(page, { page: 3, zoomMode: 'custom' });
+
+  await page.click('#zoom-in');
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '175%');
+  await page.click('#zoom-out');
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '150%');
+
+  // Ctrl + wheel uses the same zoom ladder.
+  await waitForReady(page, 3);
+  await page.locator('#viewer').evaluate((node) => {
+    node.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '175%');
+  await page.click('#zoom-out');
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '150%');
+
+  // Back to fit-width, then collapsing the sidebar must widen pages while keeping page 3 anchored.
+  await chooseZoomMode(page, '适合宽度');
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '适合宽度');
+  await waitForReady(page, 3);
+  await waitForCurrentPage(page, 3);
+  const beforeCollapse = await metrics();
+  await page.click('#sidebar-toggle');
+  await page.waitForFunction(() => !document.querySelector('#app').classList.contains('sidebar-open'));
+  await page.waitForFunction(
+    (previousWidth) => document.querySelector('.pdf-page[data-page="1"]').getBoundingClientRect().width > previousWidth + 30,
+    beforeCollapse.firstWidth,
+    { timeout: 8000 },
+  );
+  await page.waitForFunction(
+    () => document.querySelector('.pdf-page[data-page="3"]')?.dataset.rendered === 'true',
+    null,
+    { timeout: 15_000 },
+  );
+  await waitForCurrentPage(page, 3);
+  m = await metrics();
+  assert.ok(m.firstWidth > beforeCollapse.firstWidth + 30);
+  assert.ok(Math.abs(m.firstWidth - (m.viewerWidth - 2 * m.gutter)) <= 2, JSON.stringify(m));
+  assert.equal(await page.getAttribute('#sidebar-toggle', 'aria-expanded'), 'false');
+
+  await page.click('#sidebar-toggle');
+  await page.waitForFunction(() => document.querySelector('#app').classList.contains('sidebar-open'));
+  await page.waitForFunction(
+    (previousWidth) => document.querySelector('.pdf-page[data-page="1"]').getBoundingClientRect().width <= previousWidth + 2,
+    beforeCollapse.firstWidth,
+    { timeout: 8000 },
+  );
+  await waitForCurrentPage(page, 3);
+  const expanded = await metrics();
+  assert.ok(Math.abs(expanded.firstWidth - beforeCollapse.firstWidth) <= 2, JSON.stringify(expanded));
+
+  // Max zoom disables the zoom-in button; the menu does not exceed 400%.
+  await openZoomMenu(page);
+  await page.locator('.zoom-chip[data-zoom-percent="400"]').click();
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '400%');
+  await waitForReady(page, 3);
+  assert.equal(await page.isDisabled('#zoom-in'), true);
+  assert.equal(await page.isDisabled('#zoom-out'), false);
+
+  // Saved zoom mode and percentage survive a reload.
+  await page.waitForFunction(
+    () => window.__host.view.zoomMode === 'custom' && Math.round(window.__host.view.zoomPercent) === 400,
+    null,
+    { timeout: 6000 },
+  );
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await waitForReady(page, 3);
+  await waitForCurrentPage(page, 3);
+  assert.equal((await page.locator('#zoom-label').textContent())?.trim(), '400%');
+  assert.equal(await page.getAttribute('#app', 'data-zoom-mode'), 'custom');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 06 · PDF outline (nested) and sidebar tabs
+// ---------------------------------------------------------------------------
+
+test('outline tab shows nested PDF outline entries and jumps to their pages', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+
+  await page.click('#tab-outline');
+  await page.waitForSelector('#outline-panel:not([hidden])');
+  await page.waitForFunction(() => document.querySelectorAll('.outline-link').length === 6, null, { timeout: 8000 });
+  assert.equal(await page.getAttribute('#tab-outline', 'aria-selected'), 'true');
+  assert.equal(await page.getAttribute('#tab-bookmarks', 'aria-selected'), 'false');
+  assert.equal(await page.locator('.outline-children .outline-link').count(), 1);
+  const titles = await page.locator('.outline-link .outline-title').allTextContents();
+  assert.ok(titles.includes('封面'));
+  assert.ok(titles.includes('03 · 专注，是把页面还给文字'));
+  assert.ok(titles.includes('快捷键与主题'));
+  assert.equal(await page.locator('.outline-summary').textContent(), '文档目录 · 6 个条目');
+
+  await page.locator('.outline-children .outline-link').click();
+  await waitForCurrentPage(page, 4);
+  await waitForReady(page, 4);
+  assert.equal(await page.getAttribute('#app', 'data-sidebar-tab'), 'outline');
+
+  // Roving tabindex + arrow keys switch tabs.
+  await page.locator('#tab-outline').focus();
+  await page.keyboard.press('ArrowLeft');
+  assert.equal(await page.getAttribute('#tab-bookmarks', 'aria-selected'), 'true');
+  assert.equal(await page.locator('#bookmarks-panel').isVisible(), true);
+  assert.equal(await page.locator('#outline-panel').isVisible(), false);
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.getAttribute('#tab-outline', 'aria-selected'), 'true');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 07 · Password-protected PDFs
+// ---------------------------------------------------------------------------
+
+test('password-protected PDFs show an accessible prompt and unlock locally', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await newPage(context);
+  await gotoReader(page, { file: 'protected.pdf', kind: 'dark' });
+  await page.waitForSelector('#password-form', { timeout: 15_000 });
+  assert.equal(await page.locator('#password-form h2').textContent(), '这份 PDF 受密码保护');
+  assert.equal(await page.locator('#password-error').isVisible(), false);
+  assert.equal(await page.inputValue('#pdf-password'), '');
+  assert.equal(await page.locator('#pdf-password').getAttribute('type'), 'password');
+
+  await page.click('#password-visibility');
+  assert.equal(await page.locator('#pdf-password').getAttribute('type'), 'text');
+  await page.click('#password-visibility');
+  assert.equal(await page.locator('#pdf-password').getAttribute('type'), 'password');
+
+  await page.fill('#pdf-password', 'not-the-password');
+  await page.click('#password-submit');
+  await page.waitForFunction(
+    () => {
+      const error = document.querySelector('#password-error');
+      return error instanceof HTMLElement && !error.hidden && error.textContent?.includes('密码不正确');
+    },
+    null,
+    { timeout: 12_000 },
+  );
+  assert.equal(await page.inputValue('#pdf-password'), '');
+
+  await page.fill('#pdf-password', 'honhsi');
+  await page.click('#password-submit');
+  await waitForReady(page, 1);
+  assert.equal(await page.locator('.pdf-page').count(), 5);
+  assert.equal(await page.locator('#password-form').count(), 0);
+  assert.equal(await page.locator('#state-layer').isVisible(), false);
+  assert.doesNotMatch(await page.locator('body').innerText(), /not-the-password/);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 08 · Error state, retry, and choose another file
+// ---------------------------------------------------------------------------
+
+test('invalid PDFs render a helpful error state with retry and file picker actions', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await newPage(context);
+  await gotoReader(page, { file: 'broken.pdf', kind: 'dark' });
+  await page.waitForSelector('.error-card', { timeout: 15_000 });
+  assert.equal(await page.locator('.error-card h2').textContent(), '无法打开这份 PDF');
+  const message = await page.locator('#state-error-message').textContent();
+  assert.ok(message && message.length > 8);
+  assert.equal(await page.isDisabled('#page-input'), true);
+  assert.equal(await page.isDisabled('#bookmark-toggle'), true);
+  assert.equal(await page.locator('.pdf-page').count(), 0);
+
+  await page.click('#choose-other');
+  await waitForHost(page, () => window.__host.opened === 1);
+
+  await page.click('#retry-load');
+  await page.waitForSelector('.loading-card', { timeout: 5000 });
+  await page.waitForSelector('.error-card', { timeout: 15_000 });
+  assert.equal(await page.locator('#state-error-message').textContent(), message);
+  // The webview logs load failures for diagnostics; both expected attempts should produce one.
+  assert.equal(errors.length, 2, JSON.stringify(errors));
+  assert.equal(errors.every((entry) => entry.includes('[Honhsi PDF] 加载失败')), true, JSON.stringify(errors));
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 09 · Single-page PDF without outline: empty states and guards
+// ---------------------------------------------------------------------------
+
+test('single-page PDFs without an outline show empty states and sensible guards', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'plain.pdf', kind: 'light' });
+  assert.equal(await page.locator('.pdf-page').count(), 1);
+  assert.equal((await page.locator('#page-total').textContent())?.trim(), '/ 1');
+  assert.equal(await page.isDisabled('#prev-page'), true);
+  assert.equal(await page.isDisabled('#next-page'), true);
+  assert.equal(await page.locator('#bookmarks-panel .empty-title').textContent(), '还没有书签');
+
+  await page.click('#tab-outline');
+  await page.waitForFunction(
+    () => document.querySelector('#outline-panel .empty-title')?.textContent === '没有内置目录',
+    null,
+    { timeout: 8000 },
+  );
+  assert.ok((await page.locator('#outline-panel .empty-text').textContent()).includes('书签'));
+
+  await page.click('#tab-bookmarks');
+  await page.fill('#page-input', '2');
+  await page.press('#page-input', 'Enter');
+  await waitForToast(page, '只有 1 页');
+  assert.equal(await page.inputValue('#page-input'), '1');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// 10 · Narrow layout and mobile sidebar overlay
+// ---------------------------------------------------------------------------
+
+test('narrow layouts keep controls on screen and use an overlay sidebar', async () => {
+  const context = await browser.newContext({ viewport: { width: 480, height: 780 } });
+  const { page, errors } = await openReader(context, { kind: 'dark' });
+
+  const initial = await page.evaluate(() => {
+    const rect = (selector) => {
+      const node = document.querySelector(selector);
+      const box = node.getBoundingClientRect();
+      return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width };
+    };
+    return {
+      sidebarOpen: document.querySelector('#app').classList.contains('sidebar-open'),
+      sidebarDisplay: getComputedStyle(document.querySelector('#sidebar')).display,
+      scrimHidden: document.querySelector('#sidebar-scrim').hidden,
+      docMetaDisplay: getComputedStyle(document.querySelector('.doc-meta')).display,
+      pageTotalDisplay: getComputedStyle(document.querySelector('#page-total')).display,
+      left: rect('.topbar-left'),
+      center: rect('.topbar-center'),
+      right: rect('.topbar-right'),
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+    };
+  });
+  assert.equal(initial.sidebarOpen, false);
+  assert.equal(initial.sidebarDisplay, 'none');
+  assert.equal(initial.scrimHidden, true);
+  assert.equal(initial.docMetaDisplay, 'none');
+  assert.equal(initial.pageTotalDisplay, 'none');
+  assert.ok(initial.left.left >= 0 && initial.left.right <= 480, JSON.stringify(initial));
+  assert.ok(initial.center.left >= 0 && initial.center.right <= 480, JSON.stringify(initial));
+  assert.ok(initial.right.left >= 0 && initial.right.right <= 480, JSON.stringify(initial));
+  assert.ok(initial.overflow <= 0, `document overflows by ${initial.overflow}px`);
+
+  await page.click('#sidebar-toggle');
+  await page.waitForSelector('#sidebar-scrim:not([hidden])');
+  const overlay = await page.evaluate(() => {
+    const side = document.querySelector('#sidebar').getBoundingClientRect();
+    return {
+      open: document.querySelector('#app').classList.contains('sidebar-open'),
+      position: getComputedStyle(document.querySelector('#sidebar')).position,
+      width: side.width,
+      left: side.left,
+    };
+  });
+  assert.equal(overlay.open, true);
+  assert.equal(overlay.position, 'absolute');
+  assert.ok(overlay.width <= 316 && overlay.left === 0, JSON.stringify(overlay));
+  assert.equal(await page.locator('#bookmark-toggle').isVisible(), true);
+
+  await page.click('#sidebar-scrim', { position: { x: 440, y: 300 } });
+  await page.waitForFunction(() => !document.querySelector('#app').classList.contains('sidebar-open'));
+  assert.equal(await page.locator('#sidebar-scrim').isVisible(), false);
+
+  // The same viewport can still open the overlay with the keyboard and close it with Escape.
+  await page.locator('#sidebar-toggle').focus();
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('#sidebar-scrim:not([hidden])');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('#app').classList.contains('sidebar-open'));
+
+  // Wide viewport uses the docked sidebar again; resizing back should restore fit-width.
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.waitForFunction(() => window.innerWidth === 1280);
+  await page.click('#sidebar-toggle');
+  await page.waitForFunction(() => document.querySelector('#app').classList.contains('sidebar-open'));
+  await page.waitForFunction(
+    () => getComputedStyle(document.querySelector('#sidebar')).position === 'relative',
+  );
+  const docked = await page.locator('#sidebar').evaluate((node) => node.getBoundingClientRect().width);
+  assert.equal(Math.round(docked), 288);
+  assert.equal(await page.locator('#sidebar-scrim').isVisible(), false);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
+// Runner
+// ---------------------------------------------------------------------------
+
+let failed = 0;
+let passed = 0;
+const startedAt = Date.now();
+for (let index = 0; index < tests.length; index += 1) {
+  const { name, fn } = tests[index];
+  const t0 = Date.now();
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  ✓ ${String(index + 1).padStart(2, '0')}  ${name} (${Date.now() - t0} ms)`);
+  } catch (error) {
+    failed += 1;
+    console.error(`  ✗ ${String(index + 1).padStart(2, '0')}  ${name} (${Date.now() - t0} ms)`);
+    console.error(String(error?.stack || error).split('\n').map((line) => `      ${line}`).join('\n'));
+    if (BAIL) {
+      break;
+    }
+  }
+}
+await browser.close();
+await new Promise((resolve) => server.close(resolve));
+
+console.log(`\n${passed}/${tests.length} E2E checks passed in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+if (failed > 0) {
+  process.exitCode = 1;
+}
