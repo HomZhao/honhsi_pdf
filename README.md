@@ -1,7 +1,7 @@
 # Honhsi PDF · 沉浸式阅读
 
 <p align="center">
-  <img src="logo.svg" width="112" height="123" alt="Honhsi PDF 标志">
+  <img src="./icon.png" width="112" height="123" alt="Honhsi PDF 标志">
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
   记住重要的页面，把纸张调成此刻最舒服的颜色。
 </p>
 
-![Honhsi PDF 在 VS Code 中跟随浅色主题，侧栏显示两个书签](docs/screenshots/vscode-light-auto.png)
+![Honhsi PDF 在 VS Code 中跟随浅色主题，侧栏显示两个书签](./docs/screenshots/vscode-light-auto.png)
 
 > 上图来自真实的 VS Code 扩展开发宿主：浅色主题下选择「跟随 VS Code」，自动采用编辑器的底色与墨色；侧栏显示两枚书签，回到上次阅读的第 3 页。
 
@@ -33,11 +33,11 @@ Honhsi PDF 是一个完全在本地运行的 VS Code 自定义编辑器。它不
 
 | 羊皮纸 + 书签 | 主题选择器 |
 | --- | --- |
-| ![羊皮纸主题与书签侧栏](docs/screenshots/hero-sepia.png) | ![主题选择器，包含跟随 VS Code 与六种纸色](docs/screenshots/theme-picker.png) |
+| ![羊皮纸主题与书签侧栏](./docs/screenshots/hero-sepia.png) | ![主题选择器，包含跟随 VS Code 与六种纸色](./docs/screenshots/theme-picker.png) |
 | **夜读主题** | **窄屏浮层侧栏** |
-| ![夜读主题，深色纸张配两枚书签](docs/screenshots/midnight-reading.png) | ![窄屏下的侧栏浮层](docs/screenshots/mobile-sidebar.png) |
+| ![夜读主题，深色纸张配两枚书签](./docs/screenshots/midnight-reading.png) | ![窄屏下的侧栏浮层](./docs/screenshots/mobile-sidebar.png) |
 
-上面的预览来自阅读器本身（同一份真实 PDF 与同一份打包后的 Webview 代码），文档是随扩展提供的 [阅读示例.pdf](samples/阅读示例.pdf)。
+上面的预览来自阅读器本身（同一份真实 PDF 与同一份打包后的 Webview 代码），文档是随扩展提供的 [阅读示例.pdf](./samples/阅读示例.pdf)。
 
 ## 安装
 
@@ -65,7 +65,7 @@ npm install
 npm run build
 ```
 
-用 VS Code 打开本目录，按 `F5` 启动 **Extension Development Host**，然后打开 [samples/阅读示例.pdf](samples/阅读示例.pdf) 即可体验。也可以运行 `npm run package` 重新生成 VSIX。
+用 VS Code 打开本目录，按 `F5` 启动 **Extension Development Host**，然后打开 [samples/阅读示例.pdf](./samples/阅读示例.pdf) 即可体验。也可以运行 `npm run package` 重新生成 VSIX。
 
 ## 使用指南
 
