@@ -9,6 +9,16 @@
   记住重要的页面，把纸张调成此刻最舒服的颜色。
 </p>
 
+<p align="center">
+  <a href="https://github.com/HomZhao/honhsi_pdf.git" title="在 GitHub 上查看 Honhsi PDF">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HomZhao/honhsi_pdf/master/docs/github-light.svg">
+      <img src="https://raw.githubusercontent.com/HomZhao/honhsi_pdf/master/docs/github.svg" width="18" height="18" alt="GitHub 图标">
+    </picture>
+    <strong>GitHub</strong>
+  </a>
+</p>
+
 ![Honhsi PDF 在 VS Code 中跟随浅色主题，侧栏显示两个书签](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/vscode-light-auto.png)
 
 > 上图来自真实的 VS Code 扩展开发宿主：浅色主题下选择「跟随 VS Code」，自动采用编辑器的底色与墨色；侧栏显示两枚书签，回到上次阅读的第 3 页。
