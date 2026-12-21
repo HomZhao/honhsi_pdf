@@ -1,7 +1,7 @@
 # Honhsi PDF · 沉浸式阅读
 
 <p align="center">
-  <img src="./icon.png" width="112" height="123" alt="Honhsi PDF 标志">
+  <img src="https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/icon.png" width="120" height="120" alt="Honhsi PDF 标志">
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
   记住重要的页面，把纸张调成此刻最舒服的颜色。
 </p>
 
-![Honhsi PDF 在 VS Code 中跟随浅色主题，侧栏显示两个书签](./docs/screenshots/vscode-light-auto.png)
+![Honhsi PDF 在 VS Code 中跟随浅色主题，侧栏显示两个书签](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/vscode-light-auto.png)
 
 > 上图来自真实的 VS Code 扩展开发宿主：浅色主题下选择「跟随 VS Code」，自动采用编辑器的底色与墨色；侧栏显示两枚书签，回到上次阅读的第 3 页。
 
@@ -33,23 +33,23 @@ Honhsi PDF 是一个完全在本地运行的 VS Code 自定义编辑器。它不
 
 | 羊皮纸 + 书签 | 主题选择器 |
 | --- | --- |
-| ![羊皮纸主题与书签侧栏](./docs/screenshots/hero-sepia.png) | ![主题选择器，包含跟随 VS Code 与六种纸色](./docs/screenshots/theme-picker.png) |
+| ![羊皮纸主题与书签侧栏](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/hero-sepia.png) | ![主题选择器，包含跟随 VS Code 与六种纸色](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/theme-picker.png) |
 | **夜读主题** | **窄屏浮层侧栏** |
-| ![夜读主题，深色纸张配两枚书签](./docs/screenshots/midnight-reading.png) | ![窄屏下的侧栏浮层](./docs/screenshots/mobile-sidebar.png) |
+| ![夜读主题，深色纸张配两枚书签](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/midnight-reading.png) | ![窄屏下的侧栏浮层](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/mobile-sidebar.png) |
 
-上面的预览来自阅读器本身（同一份真实 PDF 与同一份打包后的 Webview 代码），文档是随扩展提供的 [阅读示例.pdf](./samples/阅读示例.pdf)。
+上面的预览来自阅读器本身（同一份真实 PDF 与同一份打包后的 Webview 代码），文档是随扩展提供的 [阅读示例.pdf](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/samples/阅读示例.pdf)。
 
 ## 安装
 
-需要 **VS Code 1.150 或更高版本**。
+需要 **VS Code 1.90 或更高版本**。
 
 ### 方式一：安装 VSIX（推荐）
 
-1. 取得项目根目录下的 `honhsi-pdf-0.1.0.vsix`。
+1. 取得项目根目录下的 `honhsi-pdf-0.0.1.vsix`。
 2. 在 VS Code 中打开扩展视图，点击右上角 `…` → **Install from VSIX…**，选择该文件；或者执行：
 
    ```powershell
-   code --install-extension .\honhsi-pdf-0.1.0.vsix
+   code --install-extension .\honhsi-pdf-0.0.1.vsix
    ```
 
 3. 安装后直接双击任意 `.pdf` 文件即可打开。如果 PDF 已经用其他编辑器打开，关闭该标签页后再打开，或右键标签页选择 **Reopen Editor With… → Honhsi PDF Reader**。
@@ -65,7 +65,7 @@ npm install
 npm run build
 ```
 
-用 VS Code 打开本目录，按 `F5` 启动 **Extension Development Host**，然后打开 [samples/阅读示例.pdf](./samples/阅读示例.pdf) 即可体验。也可以运行 `npm run package` 重新生成 VSIX。
+用 VS Code 打开本目录，按 `F5` 启动 **Extension Development Host**，然后打开 [samples/阅读示例.pdf](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/samples/阅读示例.pdf) 即可体验。也可以运行 `npm run package` 重新生成 VSIX。
 
 ## 使用指南
 
@@ -212,7 +212,7 @@ npm run typecheck        # 分别检查扩展宿主与 Webview（含严格模式
 npm test                 # Vitest：47 个单元测试（状态存储、主题映射、工具函数）
 npm run test:e2e         # Playwright 驱动本机 Edge 跑 10 组真实浏览器场景
 npm run check            # typecheck + unit tests + build
-npm run package          # 构建并生成 honhsi-pdf-0.1.0.vsix
+npm run package          # 构建并生成 honhsi-pdf-0.0.1.vsix
 ```
 
 端到端测试需要本机有 Microsoft Edge（Chromium）；也可用 `HONHSI_EDGE` 指向其他 Chromium 浏览器的可执行文件。测试脚本会在本机临时端口启动一个静态服务器，并直接加载 `dist/` 与真实 PDF 夹具，覆盖：
@@ -240,4 +240,4 @@ npm run package          # 构建并生成 honhsi-pdf-0.1.0.vsix
 
 ## 许可
 
-本扩展的源代码以 [MIT License](LICENSE) 发布。阅读器内置的 [PDF.js](licenses/pdfjs-LICENSE.txt)（Apache License 2.0）及其随附的 CMap、字体、WASM 解码器、ICC 配置受各自许可证保护，许可证文件随 `dist/` 一并分发。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本扩展的源代码以 [MIT License](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/LICENSE) 发布。阅读器内置的 [PDF.js](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/licenses/pdfjs-LICENSE.txt)（Apache License 2.0）及其随附的 CMap、字体、WASM 解码器、ICC 配置受各自许可证保护，许可证文件随 `dist/` 一并分发。详见 [THIRD_PARTY_NOTICES.md](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/THIRD_PARTY_NOTICES.md)。
