@@ -12,8 +12,8 @@
 <p align="center">
   <a href="https://github.com/HomZhao/honhsi_pdf.git" title="在 GitHub 上查看 Honhsi PDF">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HomZhao/honhsi_pdf/master/docs/github-light.svg">
-      <img src="https://raw.githubusercontent.com/HomZhao/honhsi_pdf/master/docs/github.svg" width="18" height="18" alt="GitHub 图标">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/HomZhao/honhsi_pdf/master/docs/github-light.png">
+      <img src="https://raw.githubusercontent.com/HomZhao/honhsi_pdf/master/docs/github.png" width="18" height="18" alt="GitHub 图标">
     </picture>
     <strong>GitHub</strong>
   </a>
