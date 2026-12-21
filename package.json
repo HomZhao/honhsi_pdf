@@ -7,7 +7,7 @@
   "license": "MIT",
   "icon": "icon.png",
   "engines": {
-    "vscode": "^1.150.0"
+    "vscode": "^1.90.0"
   },
   "categories": [
     "Other",
@@ -136,7 +136,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/vscode": "~1.150.0",
+    "@types/vscode": "~1.90.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "pdfjs-dist": "6.5.438",
