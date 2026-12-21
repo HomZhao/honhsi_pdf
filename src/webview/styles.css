@@ -146,6 +146,7 @@ button {
   --hover-bg: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.17));
   --active-bg: var(--vscode-toolbar-activeBackground, rgba(128, 128, 128, 0.26));
   --focus: var(--vscode-focusBorder, #007fd4);
+  --link-accent: var(--vscode-textLink-foreground, #3794ff);
   --input-bg: var(--vscode-input-background, #3c3c3c);
   --input-fg: var(--vscode-input-foreground, #cccccc);
   --input-border: var(--vscode-input-border, rgba(128, 128, 128, 0.32));
@@ -1249,6 +1250,40 @@ body.vscode-light .app {
 
 .textLayer.selecting .endOfContent {
   top: 0;
+}
+
+/* PDF link annotations: transparent hotspots above the text layer. */
+.linkLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.pdf-link {
+  position: absolute;
+  display: block;
+  border-radius: 2px;
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
+  text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 110ms ease,
+    box-shadow 110ms ease;
+}
+
+.pdf-link:hover {
+  background: color-mix(in srgb, var(--link-accent) 16%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--link-accent) 36%, transparent);
+}
+
+.pdf-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  background: color-mix(in srgb, var(--link-accent) 14%, transparent);
 }
 
 /* ---------- State cards: loading, password, errors ---------- */

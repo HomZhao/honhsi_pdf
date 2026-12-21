@@ -10,6 +10,7 @@ import {
   type ReaderView,
   type ThemeId,
 } from '../shared/protocol';
+import { normalizeExternalLink } from '../shared/links';
 import { ReaderStateStore } from './stateStore';
 import { buildWebviewHtml } from './webviewHtml';
 
@@ -210,6 +211,25 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
           const view = parseView(raw.view);
           if (view) {
             await this.store.saveView(docKey, view);
+          }
+          break;
+        }
+        case 'openLink': {
+          if (!ready) {
+            return;
+          }
+          const url = normalizeExternalLink(raw.url);
+          if (!url) {
+            this.log('Ignored a link with an unsupported or malformed target');
+            return;
+          }
+          try {
+            const opened = await vscode.env.openExternal(vscode.Uri.parse(url, true));
+            if (!opened) {
+              void vscode.window.showWarningMessage('Honhsi PDF：无法在外部应用中打开这个链接。');
+            }
+          } catch (error) {
+            await reportFailure('打开链接', error);
           }
           break;
         }

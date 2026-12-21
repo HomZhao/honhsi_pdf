@@ -22,6 +22,7 @@ Honhsi PDF 是一个完全在本地运行的 VS Code 自定义编辑器。它不
 | 功能 | 你能做什么 |
 | --- | --- |
 | 舒适阅读 | 连续滚动、按宽度/整页/固定比例缩放、从 PDF 自带目录跳转、选中并复制文字（文本型 PDF） |
+| 可点击链接 | 点击 PDF 中的外部链接在系统浏览器或邮件客户端打开；内部链接在当前文档内跳到目标页与目标位置 |
 | 页内书签 | 一键收藏当前页，自动从页面文字提取标题建议，在侧栏里重命名、跳转、删除并撤销误删；同一页只保留一枚书签 |
 | 记住进度 | 重新打开同一份 PDF 时回到上次阅读的页码与缩放方式 |
 | 文档主题 | 6 种纸张配色（素白、羊皮纸、晨杏、青笺、雾蓝、夜读）与「跟随 VS Code」；切换时页面正文、背景、彩色图表都会同步着色 |
@@ -116,6 +117,14 @@ npm run build
 - `+` / `−` 按钮按固定档位放大、缩小；在阅读区按住 `Ctrl`（macOS 为 `Cmd`）滚动滚轮也能缩放。
 - 调整缩放或开关侧栏时，阅读区会尽量保持当前阅读位置不跳动；PDF 页面为双语/混合尺寸时会按实际页面比例排版。
 
+### 文档中的链接
+
+- PDF 里的链接标注会变成可点击的热点：鼠标移上去有高亮提示，也可以按 `Tab` 聚焦后按 `Enter` 打开。
+- `http` / `https` 链接交由系统默认浏览器打开，`mailto:` 链接交由系统邮件客户端；阅读器本身不会跳转到网页。
+- 指向文档内部页面的链接（包括命名目标和 `FirstPage` / `LastPage` / `NextPage` / `PrevPage` 命名动作）直接在当前标签页内跳转；目标带有纵向坐标时会定位到对应位置。
+- 缩放或重排后链接热点会自动跟随页面重新对齐；切换页面离开视口后会随页面一起释放。
+- 出于安全考虑，`javascript:`、`file:`、`data:` 等不属于 `http` / `https` / `mailto` 的目标会被忽略，失效的目标也不会生成可点击区域。
+
 ### 阅读进度与恢复
 
 Honhsi PDF 会记住每份 PDF 上次所在的页码、缩放方式和缩放百分比；关闭标签页或重启窗口后重新打开同一份文档，会回到上次的位置。可以通过 `honhsiPdf.restoreLastPage` 关闭页码恢复。
@@ -172,6 +181,7 @@ Honhsi PDF 会记住每份 PDF 上次所在的页码、缩放方式和缩放百�
 - 书签与阅读进度以文件 URI 为键：**移动或重命名 PDF 后，原书签不会跟随**；重新收藏即可。
 - 极少数冷启动场景（全新的 VS Code 配置尚未扫描扩展时，直接把 PDF 作为命令行参数传入）可能先以纯文本编辑器打开；重新打开文件即可，后续启动会直接使用 Honhsi PDF Reader。
 - 暂不支持 PDF 搜索、批注/高亮写回、表单填写、数字签名验证、OCR 与云同步。
+- 链接功能只处理 PDF 内嵌的 Link 标注；仅支持 `http` / `https` / `mailto` 外部链接、文档内跳转与常见命名动作，其他动作、附件与脚本会被忽略。不是链接标注的普通文字不会被自动识别为链接。
 - 扫描版 PDF 会按图像显示和着色，但其中没有可选取的文字。
 - 主题着色会改变整页的明暗与色相，不等同于原稿色彩管理；对色彩准确度敏感的审阅，请使用浅色预设或「跟随 VS Code」并在需要时切回其他编辑器核对原色。
 - 超大文档的页尺寸会先批量解析，再按视口附近懒渲染；数百页的复杂图纸可能需要更长首屏时间。
@@ -190,6 +200,7 @@ src/
     extension.ts
   shared/
     protocol.ts            扩展宿主与 Webview 共享的消息和类型
+    links.ts               链接协议校验、目标解析与命名动作（纯逻辑，可单测）
   webview/                浏览器端阅读器
     main.ts                应用状态、渲染调度、交互与无障碍
     theme.ts               纸色解析、对比度、逐像素双色调映射
@@ -198,7 +209,7 @@ src/
     styles.css             VS Code 变量驱动的界面样式、PDF.js 文字层、响应式布局
 dist/                      构建产物（随 VSIX 发布）：扩展、Webview、Worker、CMap、字体、WASM
 samples/                   可直接打开的示例 PDF
-tests/                     47 个单元测试、10 组浏览器端到端场景、测试夹具
+tests/                     56 个单元测试、13 组浏览器端到端场景、测试夹具
 scripts/                   示例 PDF 与图标生成工具
 docs/screenshots/          README 使用的产品截图
 ```
@@ -209,8 +220,8 @@ docs/screenshots/          README 使用的产品截图
 npm install              # 安装开发依赖
 npm run build            # esbuild：扩展 + Webview + CSS + PDF.js 运行时资源
 npm run typecheck        # 分别检查扩展宿主与 Webview（含严格模式）
-npm test                 # Vitest：47 个单元测试（状态存储、主题映射、工具函数）
-npm run test:e2e         # Playwright 驱动本机 Edge 跑 10 组真实浏览器场景
+npm test                 # Vitest：56 个单元测试（状态存储、主题映射、工具函数、链接）
+npm run test:e2e         # Playwright 驱动本机 Edge 跑 13 组真实浏览器场景
 npm run check            # typecheck + unit tests + build
 npm run package          # 构建并生成 honhsi-pdf-0.0.1.vsix
 ```
@@ -227,6 +238,14 @@ npm run package          # 构建并生成 honhsi-pdf-0.0.1.vsix
 8. 损坏 PDF 的错误态、重试与「选择其他文件」；
 9. 无目录单页 PDF 的空状态与单页保护；
 10. 480px 窄屏布局无溢出、浮层侧栏与 `Esc` 关闭。
+11. PDF 链接标注的安全协议过滤、热点对齐与缩放重建、外部链接交给宿主打开、内部目标与命名动作跳转。
+
+端到端场景可按名称筛选，例如只运行新增的链接场景：
+
+```powershell
+$env:HONHSI_E2E_FILTER = 'PDF links:'
+npm run test:e2e
+```
 
 ### 实现要点
 
@@ -237,6 +256,7 @@ npm run package          # 构建并生成 honhsi-pdf-0.0.1.vsix
 - **PDF.js 6.5**（`pdfjs-dist` 6.5.438）：使用 `legacy` 构建；打包 Worker、169 个 CMap、标准字体、WASM 解码器与 ICC 文件，字体/中文映射/特殊图像均无需联网。
 - **主题映射**：先用白底绘制页面，再对整页 RGBA 做亮度到「墨色 ↔ 纸张」的插值；保留 30% 原色度，使图表与高亮在深浅主题中都可辨认。
 - **无障碍**：语义化工具栏与标签页、`aria-pressed` / `aria-checked` / `aria-current` 状态、焦点可见样式、菜单方向键导航、`prefers-reduced-motion` 支持；正文保留 PDF.js 文字层，支持原生选择和复制。
+- **可点击链接**：渲染每页时读取 PDF.js 的 Link 标注，在文字层上方按页面视口坐标生成透明的语义化 `<a>` 热点；内部目标由阅读器解析并滚动到目标位置，外部 URL 经 Webview 与扩展宿主双重协议校验后，由扩展宿主调用 `vscode.env.openExternal` 打开。
 
 ## 许可
 

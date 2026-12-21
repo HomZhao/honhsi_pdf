@@ -91,4 +91,5 @@ export type WebviewToHostMessage =
   | { type: 'removeBookmark'; id: string }
   | { type: 'restoreBookmark'; bookmark: Bookmark }
   | { type: 'saveView'; view: ReaderView }
+  | { type: 'openLink'; url: string }
   | { type: 'openFile' };

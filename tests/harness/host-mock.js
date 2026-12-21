@@ -119,6 +119,7 @@
     kind: params.get('kind') || 'dark',
     messages: [],
     opened: 0,
+    links: [],
     respondDelay: 10,
     settings: {
       theme: saved.theme || params.get('theme') || 'auto',
@@ -252,6 +253,9 @@
         break;
       case 'openFile':
         host.opened += 1;
+        break;
+      case 'openLink':
+        host.links.push(message.url);
         break;
       default:
         break;

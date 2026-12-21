@@ -10,6 +10,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'dist');
 const EDGE = process.env.HONHSI_EDGE || 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const BAIL = process.env.HONHSI_E2E_BAIL === '1';
+const FILTER = (process.env.HONHSI_E2E_FILTER || '').trim().toLowerCase();
 
 const MIME = {
   '.bcmap': 'application/octet-stream',
@@ -92,6 +93,7 @@ const fixtureFiles = new Map([
   ['protected.pdf', path.join(ROOT, 'tests', 'fixtures', 'protected.pdf')],
   ['broken.pdf', path.join(ROOT, 'tests', 'fixtures', 'broken.pdf')],
   ['plain.pdf', path.join(ROOT, 'tests', 'fixtures', 'plain.pdf')],
+  ['links.pdf', path.join(ROOT, 'tests', 'fixtures', 'links.pdf')],
 ]);
 
 const server = http.createServer((request, response) => {
@@ -979,14 +981,230 @@ test('narrow layouts keep controls on screen and use an overlay sidebar', async 
 });
 
 // ---------------------------------------------------------------------------
+// 11 · PDF link annotations
+// ---------------------------------------------------------------------------
+
+test('PDF links: annotate safe targets, align hotspots and follow zoom', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+
+  const links = await page.locator('.pdf-page[data-page="1"] a.pdf-link').evaluateAll((nodes) =>
+    nodes.map((node) => ({
+      type: node.dataset.linkType,
+      url: node.dataset.linkUrl ?? null,
+      page: node.dataset.linkPage ?? null,
+      action: node.dataset.linkAction ?? null,
+      label: node.getAttribute('aria-label'),
+      href: node.getAttribute('href'),
+      target: node.getAttribute('target'),
+      rel: node.getAttribute('rel'),
+    })),
+  );
+  assert.equal(links.length, 5, JSON.stringify(links));
+  const external = links.filter((link) => link.type === 'external');
+  assert.deepEqual(
+    external.map((link) => link.url).sort(),
+    ['https://example.com/honhsi?from=pdf&x=1', 'mailto:reader@example.com'].sort(),
+  );
+  for (const link of external) {
+    assert.equal(link.target, '_blank');
+    assert.ok(link.rel?.includes('noopener'));
+    assert.ok(link.label?.includes(link.url ?? ''));
+    assert.equal(link.href, link.url);
+  }
+  assert.deepEqual(
+    links
+      .filter((link) => link.type === 'internal')
+      .map((link) => link.page)
+      .sort(),
+    ['2', '3'],
+  );
+  assert.deepEqual(
+    links.filter((link) => link.type === 'action').map((link) => link.action),
+    ['LastPage'],
+  );
+  assert.ok(links.every((link) => typeof link.label === 'string' && link.label.length > 0));
+  // Unsafe or dangling annotations never become anchors.
+  assert.ok(!links.some((link) => /^javascript:|^file:|missing-destination/i.test(link.href ?? '')));
+  assert.equal(await page.locator('.pdf-page[data-page="1"] a.pdf-link').count(), 5);
+
+  const geometry = await page.evaluate(() => {
+    const pageEl = document.querySelector('.pdf-page[data-page="1"]');
+    const pageRect = pageEl.getBoundingClientRect();
+    const items = [...pageEl.querySelectorAll('a.pdf-link')].map((node) => {
+      const rect = node.getBoundingClientRect();
+      return {
+        type: node.dataset.linkType,
+        url: node.dataset.linkUrl ?? null,
+        left: rect.left - pageRect.left,
+        top: rect.top - pageRect.top,
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    return { pageWidth: pageRect.width, pageHeight: pageRect.height, items };
+  });
+  const scale = geometry.pageWidth / 612;
+  const https = geometry.items.find((item) => item.url === 'https://example.com/honhsi?from=pdf&x=1');
+  assert.ok(https, 'HTTPS link hotspot is missing');
+  // Annotation rect is [70, 656, 300, 680] in PDF user space (origin bottom-left).
+  assert.ok(Math.abs(https.left - 70 * scale) < 1, JSON.stringify({ https, scale }));
+  assert.ok(Math.abs(https.top - (792 - 680) * scale) < 1, JSON.stringify({ https, scale }));
+  assert.ok(Math.abs(https.width - 230 * scale) < 1, JSON.stringify({ https, scale }));
+  assert.ok(Math.abs(https.height - 24 * scale) < 1, JSON.stringify({ https, scale }));
+  for (const item of geometry.items) {
+    assert.ok(item.width > 10 && item.height > 10, JSON.stringify(item));
+    assert.ok(item.left >= -0.5 && item.top >= -0.5, JSON.stringify(item));
+    assert.ok(item.left + item.width <= geometry.pageWidth + 0.5, JSON.stringify(item));
+    assert.ok(item.top + item.height <= geometry.pageHeight + 0.5, JSON.stringify(item));
+  }
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .linkLayer').count(), 1);
+
+  // Hovering gives a visible affordance without changing the rendered page.
+  const externalLink = page.locator('.pdf-page[data-page="1"] a.pdf-link[data-link-type="external"]').first();
+  await externalLink.hover();
+  await page.waitForFunction(() => {
+    const link = document.querySelector('.pdf-page[data-page="1"] a.pdf-link[data-link-type="external"]');
+    return link !== null && getComputedStyle(link).backgroundColor !== 'rgba(0, 0, 0, 0)';
+  });
+
+  // Links are rebuilt and stay aligned with the page after zooming.
+  await page.click('#zoom-menu-btn');
+  await page.locator('.zoom-chip[data-zoom-percent="200"]').click();
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '200%');
+  await waitForReady(page, 1);
+  const zoomed = await page.evaluate(() => {
+    const pageEl = document.querySelector('.pdf-page[data-page="1"]');
+    const pageRect = pageEl.getBoundingClientRect();
+    const link = pageEl.querySelector('a.pdf-link[data-link-type="external"]');
+    const rect = link.getBoundingClientRect();
+    return {
+      pageWidth: pageRect.width,
+      links: pageEl.querySelectorAll('a.pdf-link').length,
+      layers: pageEl.querySelectorAll('.linkLayer').length,
+      left: rect.left - pageRect.left,
+      top: rect.top - pageRect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+  });
+  assert.ok(zoomed.pageWidth > geometry.pageWidth * 1.2, JSON.stringify({ zoomed, geometry }));
+  assert.equal(zoomed.links, 5);
+  assert.equal(zoomed.layers, 1);
+  const zoomedScale = zoomed.pageWidth / 612;
+  assert.ok(Math.abs(zoomed.left - 70 * zoomedScale) < 1, JSON.stringify({ zoomed, zoomedScale }));
+  assert.ok(Math.abs(zoomed.top - (792 - 680) * zoomedScale) < 1, JSON.stringify({ zoomed, zoomedScale }));
+  assert.ok(Math.abs(zoomed.width - 230 * zoomedScale) < 1, JSON.stringify({ zoomed, zoomedScale }));
+  assert.ok(Math.abs(zoomed.height - 24 * zoomedScale) < 1, JSON.stringify({ zoomed, zoomedScale }));
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('PDF links: external links go through the host and keep the reader in place', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+  const readerUrlBefore = page.url();
+
+  await page.locator('a.pdf-link[data-link-type="external"][data-link-url^="https://"]').click();
+  await page.waitForFunction(() => window.__host.links.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.__host.links), [
+    'https://example.com/honhsi?from=pdf&x=1',
+  ]);
+  assert.equal(page.url(), readerUrlBefore);
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '1');
+  assert.equal(await page.getAttribute('#app', 'data-ready'), 'true');
+
+  // Anchors are keyboard focusable and Enter activates them too.
+  const mailto = page.locator('a.pdf-link[data-link-type="external"][data-link-url^="mailto:"]');
+  await mailto.focus();
+  assert.equal(await mailto.evaluate((node) => node === document.activeElement), true);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__host.links.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.__host.links), [
+    'https://example.com/honhsi?from=pdf&x=1',
+    'mailto:reader@example.com',
+  ]);
+  assert.equal(page.url(), readerUrlBefore);
+
+  // Clicking where the unsafe annotations sit must not trigger the host.
+  const unsafePoint = await page.evaluate(() => {
+    const pageEl = document.querySelector('.pdf-page[data-page="1"]');
+    const rect = pageEl.getBoundingClientRect();
+    const scale = rect.width / 612;
+    return { x: rect.left + 150 * scale, y: rect.top + (792 - 498) * scale };
+  });
+  await page.mouse.click(unsafePoint.x, unsafePoint.y);
+  await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => window.__host.links.length), 2);
+  assert.equal(page.url(), readerUrlBefore);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('PDF links: internal destinations and named actions move within the document', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+
+  const toPage2 = page.locator(
+    '.pdf-page[data-page="1"] a.pdf-link[data-link-type="internal"][data-link-page="2"]',
+  );
+  assert.equal(await toPage2.getAttribute('data-link-offset'), null);
+  await toPage2.click();
+  await waitForCurrentPage(page, 2);
+  await waitForReady(page, 2);
+  assert.equal(await page.getAttribute('#app', 'data-current-page'), '2');
+
+  const backToPage1 = page.locator(
+    '.pdf-page[data-page="2"] a.pdf-link[data-link-type="internal"][data-link-page="1"]',
+  );
+  await backToPage1.click();
+  await waitForCurrentPage(page, 1);
+  await waitForReady(page, 1);
+
+  const toPage3 = page.locator(
+    '.pdf-page[data-page="1"] a.pdf-link[data-link-type="internal"][data-link-page="3"]',
+  );
+  const offsetRatio = Number(await toPage3.getAttribute('data-link-offset'));
+  assert.ok(offsetRatio > 0.14 && offsetRatio < 0.15, `Unexpected destination offset: ${offsetRatio}`);
+  await toPage3.click();
+  await waitForCurrentPage(page, 3);
+  await waitForReady(page, 3);
+  const scrolled = await page.evaluate(() => {
+    const viewer = document.querySelector('#viewer');
+    const target = document.querySelector('.pdf-page[data-page="3"]');
+    return { scrollTop: viewer.scrollTop, offsetTop: target.offsetTop, height: target.offsetHeight };
+  });
+  assert.ok(scrolled.scrollTop > scrolled.offsetTop, JSON.stringify(scrolled));
+  assert.ok(
+    Math.abs(scrolled.scrollTop - (scrolled.offsetTop + offsetRatio * scrolled.height - 10)) < 2,
+    JSON.stringify({ scrolled, offsetRatio }),
+  );
+
+  // LastPage is a named action rather than a destination.
+  await page.fill('#page-input', '1');
+  await page.press('#page-input', 'Enter');
+  await waitForCurrentPage(page, 1);
+  await waitForReady(page, 1);
+  await page.locator('a.pdf-link[data-link-type="action"][data-link-action="LastPage"]').click();
+  await waitForCurrentPage(page, 4);
+  await waitForReady(page, 4);
+  assert.equal(await page.getAttribute('#app', 'data-total-pages'), '4');
+  // Pages without link annotations do not get an empty link layer.
+  assert.equal(await page.locator('.pdf-page[data-page="4"] .linkLayer').count(), 0);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
 let failed = 0;
 let passed = 0;
 const startedAt = Date.now();
-for (let index = 0; index < tests.length; index += 1) {
-  const { name, fn } = tests[index];
+const selectedTests = FILTER ? tests.filter(({ name }) => name.toLowerCase().includes(FILTER)) : tests;
+for (let index = 0; index < selectedTests.length; index += 1) {
+  const { name, fn } = selectedTests[index];
   const t0 = Date.now();
   try {
     await fn();
@@ -1004,7 +1222,7 @@ for (let index = 0; index < tests.length; index += 1) {
 await browser.close();
 await new Promise((resolve) => server.close(resolve));
 
-console.log(`\n${passed}/${tests.length} E2E checks passed in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
-if (failed > 0) {
+console.log(`\n${passed}/${selectedTests.length} E2E checks passed in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+if (failed > 0 || selectedTests.length === 0) {
   process.exitCode = 1;
 }

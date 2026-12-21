@@ -15,6 +15,11 @@ import {
   type WebviewToHostMessage,
   type ZoomMode,
 } from '../shared/protocol';
+import {
+  destinationTopCoordinate,
+  normalizeExternalLink,
+  resolveNamedActionPage,
+} from '../shared/links';
 import { byId, el, makeIconButton } from './dom';
 import { icon } from './icons';
 import {
@@ -63,12 +68,21 @@ const RENDER_CONCURRENCY = 2;
 const RENDER_MARGIN_PX = 900;
 const AUTOSAVE_DELAY_MS = 160;
 const MAX_OUTLINE_DEPTH = 12;
+/** PDF.js `AnnotationType.LINK`. */
+const PDF_LINK_ANNOTATION = 2;
 
 type PageStatus = 'idle' | 'queued' | 'rendering' | 'rendered' | 'error';
 type SidebarTab = 'bookmarks' | 'outline';
 type PopoverKind = 'theme' | 'zoom';
 
 interface PageDimensions {
+  width: number;
+  height: number;
+}
+
+interface LinkRectStyle {
+  left: number;
+  top: number;
   width: number;
   height: number;
 }
@@ -86,6 +100,7 @@ interface PageView {
   textLayerTask: PdfTextLayer | null;
   canvas: HTMLCanvasElement | null;
   textLayer: HTMLDivElement | null;
+  linkLayer: HTMLDivElement | null;
 }
 
 interface OutlineEntry {
@@ -575,7 +590,14 @@ class PdfReaderApp {
       passive: false,
     });
     this.dom.pages.addEventListener('click', (event: MouseEvent) => {
-      const retry = (event.target as Element | null)?.closest<HTMLElement>('[data-retry-page]');
+      const target = event.target as Element | null;
+      const link = target?.closest<HTMLAnchorElement>('a.pdf-link');
+      if (link && this.dom.pages.contains(link)) {
+        event.preventDefault();
+        this.activatePdfLink(link);
+        return;
+      }
+      const retry = target?.closest<HTMLElement>('[data-retry-page]');
       if (retry) {
         const page = Number(retry.dataset.retryPage);
         if (Number.isFinite(page)) {
@@ -880,6 +902,7 @@ class PdfReaderApp {
       textLayerTask: null,
       canvas: null,
       textLayer: null,
+      linkLayer: null,
     };
   }
 
@@ -1186,8 +1209,9 @@ class PdfReaderApp {
     view.el.dataset.rendered = 'false';
     view.canvas = null;
     view.textLayer = null;
+    view.linkLayer = null;
     view.el
-      .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .page-error')
+      .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .page-error')
       .forEach((node) => node.remove());
   }
 
@@ -1247,7 +1271,7 @@ class PdfReaderApp {
     this.zoomBy(event.deltaY < 0 ? 'in' : 'out');
   }
 
-  private jumpToPage(page: number, options: { announce?: boolean } = {}): void {
+  private jumpToPage(page: number, options: { announce?: boolean; offsetRatio?: number } = {}): void {
     if (!this.docReady || !this.views.length) {
       return;
     }
@@ -1256,7 +1280,7 @@ class PdfReaderApp {
     if (!view) {
       return;
     }
-    this.viewerScrollToPage(target);
+    this.viewerScrollToPage(target, options.offsetRatio);
     this.currentPage = target;
     this.view.page = target;
     this.updateCurrentPageUi();
@@ -1270,9 +1294,14 @@ class PdfReaderApp {
     }
   }
 
-  private viewerScrollToPage(target: number): void {
+  private viewerScrollToPage(target: number, offsetRatio = 0): void {
     const view = this.views[target - 1];
     if (!view) {
+      return;
+    }
+    const ratio = Number.isFinite(offsetRatio) ? clampNumber(offsetRatio, 0, 1) : 0;
+    if (ratio > 0) {
+      this.dom.viewer.scrollTop = Math.max(0, view.el.offsetTop + ratio * view.el.offsetHeight - 10);
       return;
     }
     const top = target <= 1 ? 0 : Math.max(0, view.el.offsetTop - 10);
@@ -1650,7 +1679,7 @@ class PdfReaderApp {
       textLayerEl.setAttribute('aria-hidden', 'false');
 
       view.el
-        .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .page-error')
+        .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .page-error')
         .forEach((node) => node.remove());
       view.el.append(canvas, textLayerEl);
       view.canvas = canvas;
@@ -1678,6 +1707,16 @@ class PdfReaderApp {
       if (isStale()) {
         return;
       }
+      try {
+        await this.renderLinkLayer(page, viewport, view, isStale);
+      } catch (linkError) {
+        if (!isStale()) {
+          console.warn('[Honhsi PDF] 链接层创建失败，页面仍可正常阅读', linkError);
+        }
+      }
+      if (isStale()) {
+        return;
+      }
       view.status = 'rendered';
       view.el.dataset.status = 'rendered';
       view.el.dataset.rendered = 'true';
@@ -1694,8 +1733,9 @@ class PdfReaderApp {
       view.textLayerTask = null;
       view.canvas = null;
       view.textLayer = null;
+      view.linkLayer = null;
       view.el
-        .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .page-error')
+        .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .page-error')
         .forEach((node) => node.remove());
       this.showPageError(view, '这一页暂时无法显示');
       view.status = 'error';
@@ -1728,6 +1768,217 @@ class PdfReaderApp {
     retry.dataset.retryPage = String(view.number);
     panel.append(retry);
     view.el.append(panel);
+  }
+
+  // ---------------------------------------------------------------------------
+  // PDF links
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Adds transparent clickable hotspots above the text layer for every Link annotation
+   * that has a usable external URL, internal destination or named action.
+   */
+  private async renderLinkLayer(
+    page: PdfPage,
+    viewport: ReturnType<PdfPage['getViewport']>,
+    view: PageView,
+    isStale: () => boolean,
+  ): Promise<void> {
+    const pdf = this.pdf;
+    if (!pdf) {
+      return;
+    }
+    let annotations: unknown[];
+    try {
+      annotations = await page.getAnnotations({ intent: 'display' });
+    } catch (error) {
+      if (!isStale()) {
+        console.warn('[Honhsi PDF] 链接标注读取失败，页面仍可正常阅读', error);
+      }
+      return;
+    }
+    if (isStale() || !Array.isArray(annotations) || annotations.length === 0) {
+      return;
+    }
+    const layer = document.createElement('div');
+    layer.className = 'linkLayer';
+    for (const raw of annotations) {
+      if (!isRecord(raw) || raw.annotationType !== PDF_LINK_ANNOTATION) {
+        continue;
+      }
+      const rect = this.linkRectStyle(raw.rect, viewport);
+      if (!rect) {
+        continue;
+      }
+      const anchor = await this.createLinkAnchor(raw, rect, viewport, pdf);
+      if (isStale()) {
+        return;
+      }
+      if (anchor) {
+        layer.append(anchor);
+      }
+    }
+    if (isStale() || layer.childElementCount === 0) {
+      return;
+    }
+    view.el.append(layer);
+    view.linkLayer = layer;
+  }
+
+  private linkRectStyle(rawRect: unknown, viewport: ReturnType<PdfPage['getViewport']>): LinkRectStyle | null {
+    if (!Array.isArray(rawRect) || rawRect.length < 4) {
+      return null;
+    }
+    const values = rawRect.slice(0, 4).map(Number);
+    const [x1, y1, x2, y2] = values as [number, number, number, number];
+    if (![x1, y1, x2, y2].every((value) => Number.isFinite(value))) {
+      return null;
+    }
+    const [px1, py1] = viewport.convertToViewportPoint(Math.min(x1, x2), Math.min(y1, y2));
+    const [px2, py2] = viewport.convertToViewportPoint(Math.max(x1, x2), Math.max(y1, y2));
+    const left = clampNumber(Math.min(px1, px2), 0, viewport.width);
+    const right = clampNumber(Math.max(px1, px2), 0, viewport.width);
+    const top = clampNumber(Math.min(py1, py2), 0, viewport.height);
+    const bottom = clampNumber(Math.max(py1, py2), 0, viewport.height);
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 1 || height < 1) {
+      return null;
+    }
+    return { left, top, width, height };
+  }
+
+  private async createLinkAnchor(
+    annotation: Record<string, unknown>,
+    rect: LinkRectStyle,
+    viewport: ReturnType<PdfPage['getViewport']>,
+    pdf: PdfDocument,
+  ): Promise<HTMLAnchorElement | null> {
+    const anchor = document.createElement('a');
+    anchor.className = 'pdf-link';
+    anchor.style.left = `${rect.left}px`;
+    anchor.style.top = `${rect.top}px`;
+    anchor.style.width = `${rect.width}px`;
+    anchor.style.height = `${rect.height}px`;
+
+    const externalUrl = normalizeExternalLink(annotation.url);
+    if (externalUrl) {
+      anchor.dataset.linkType = 'external';
+      anchor.dataset.linkUrl = externalUrl;
+      anchor.href = externalUrl;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      anchor.title = externalUrl;
+      anchor.setAttribute('aria-label', `打开外部链接：${externalUrl}`);
+      return anchor;
+    }
+
+    if (annotation.dest !== undefined && annotation.dest !== null) {
+      const destination = await this.resolveLinkDestination(annotation.dest, pdf);
+      if (!destination) {
+        return null;
+      }
+      anchor.dataset.linkType = 'internal';
+      anchor.dataset.linkPage = String(destination.page);
+      anchor.href = `#page=${destination.page}`;
+      const topCoordinate = destinationTopCoordinate(destination.array);
+      if (topCoordinate !== null && viewport.rotation === 0) {
+        const [, viewportY] = viewport.convertToViewportPoint(0, topCoordinate);
+        const offsetRatio = clampNumber(viewportY / viewport.height, 0, 1);
+        if (offsetRatio > 0.001) {
+          anchor.dataset.linkOffset = offsetRatio.toFixed(4);
+        }
+      }
+      const label = `跳转到第 ${destination.page} 页`;
+      anchor.title = label;
+      anchor.setAttribute('aria-label', label);
+      return anchor;
+    }
+
+    if (typeof annotation.action === 'string') {
+      const label = this.namedActionLabel(annotation.action);
+      if (!label) {
+        return null;
+      }
+      anchor.dataset.linkType = 'action';
+      anchor.dataset.linkAction = annotation.action;
+      anchor.href = '#';
+      anchor.title = label;
+      anchor.setAttribute('aria-label', label);
+      return anchor;
+    }
+    return null;
+  }
+
+  private async resolveLinkDestination(
+    rawDestination: unknown,
+    pdf: PdfDocument,
+  ): Promise<{ page: number; array: readonly unknown[] } | null> {
+    try {
+      let destination: unknown = rawDestination;
+      if (typeof destination === 'string') {
+        destination = await pdf.getDestination(destination);
+      }
+      if (!Array.isArray(destination) || destination.length === 0) {
+        return null;
+      }
+      const target = destination[0] as unknown;
+      let page: number | null = null;
+      if (typeof target === 'number' && Number.isInteger(target) && target >= 0) {
+        page = clampPageValue(target + 1, this.numPages);
+      } else if (target !== null && target !== undefined) {
+        const index = await pdf.getPageIndex(target as never);
+        if (Number.isInteger(index) && index >= 0) {
+          page = clampPageValue(index + 1, this.numPages);
+        }
+      }
+      return page === null ? null : { page, array: destination };
+    } catch {
+      return null;
+    }
+  }
+
+  private namedActionLabel(action: string): string | null {
+    switch (action) {
+      case 'FirstPage':
+        return '转到第一页';
+      case 'LastPage':
+        return '转到最后一页';
+      case 'NextPage':
+        return '转到下一页';
+      case 'PrevPage':
+        return '转到上一页';
+      default:
+        return null;
+    }
+  }
+
+  private activatePdfLink(link: HTMLAnchorElement): void {
+    const kind = link.dataset.linkType;
+    if (kind === 'external') {
+      const url = normalizeExternalLink(link.dataset.linkUrl);
+      if (url) {
+        this.post({ type: 'openLink', url });
+      }
+      return;
+    }
+    if (kind === 'internal') {
+      const page = Number(link.dataset.linkPage);
+      if (!Number.isInteger(page) || page < 1) {
+        return;
+      }
+      const rawOffset = Number(link.dataset.linkOffset);
+      const offsetRatio =
+        link.dataset.linkOffset !== undefined && Number.isFinite(rawOffset) ? rawOffset : undefined;
+      this.jumpToPage(page, { announce: true, offsetRatio });
+      return;
+    }
+    if (kind === 'action') {
+      const target = resolveNamedActionPage(link.dataset.linkAction ?? '', this.currentPage, this.numPages);
+      if (target !== null) {
+        this.jumpToPage(target, { announce: true });
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
