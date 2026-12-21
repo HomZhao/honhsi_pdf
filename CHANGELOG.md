@@ -4,6 +4,7 @@
 
 ### 更新
 
+- 界面语言默认值改为「跟随系统」：首次打开时自动匹配当前 VS Code / 系统语言（简体中文、繁體中文、한국어、日本語，English 及其他语言回退 English）；语言菜单新增「跟随系统」选项，`honhsiPdf.language` 默认值为 `auto`。
 - README 顶部新增 GitHub 图标与仓库地址链接 `https://github.com/HomZhao/honhsi_pdf.git`，图标使用 PNG 资源并自动适配浅色与深色主题。
 - 界面语言切换在配置清单尚未刷新的 VS Code 窗口中也能立即生效，并通过本地状态保留选择；配置项可用后自动同步回 `honhsiPdf.language`。
 - 重新打包 0.0.3 安装包。

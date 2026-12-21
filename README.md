@@ -38,7 +38,7 @@ Honhsi PDF 是一个完全在本地运行的 VS Code 自定义编辑器。它不
 | 页内书签 | 一键收藏当前页，自动从页面文字提取标题建议，在侧栏里重命名、跳转、删除并撤销误删；同一页只保留一枚书签 |
 | 记住进度 | 重新打开同一份 PDF 时回到上次阅读的页码与缩放方式 |
 | 文档主题 | 6 种纸张配色（素白、羊皮纸、晨杏、青笺、雾蓝、夜读）与「跟随 VS Code」；切换时页面正文、背景、彩色图表都会同步着色 |
-| 多语言界面 | 工具栏左侧的地球按钮可随时切换简体中文、繁體中文、English、한국어、日本語；菜单、按钮、提示、对话框与日期等界面文案同步切换并记住选择 |
+| 多语言界面 | 默认跟随当前 VS Code / 系统语言自动显示简体中文、繁體中文、English、한국어 或 日本語；工具栏左侧的地球按钮也可随时手动切换并记住选择 |
 | 跟着编辑器走 | 「跟随 VS Code」读取当前编辑器主题的背景色与前景色，切换 VS Code 明暗主题时页面自动重绘，无需重开文档 |
 | 密码文档 | 遇到加密 PDF 时在阅读器内提示输入密码；密码只用于本次解锁，不保存、不上传 |
 | 小屏可用 | 窄窗口下工具栏自动收紧，侧栏改为可滑出的浮层，阅读区保持完整 |
@@ -53,7 +53,7 @@ Honhsi PDF 是一个完全在本地运行的 VS Code 自定义编辑器。它不
 | **一键生成目录** | **全屏阅读** |
 | ![在目录标签中一键生成五个标题条目](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/generated-outline.png) | ![真实 VS Code 中的全屏阅读：PDF 铺满整个屏幕，仅保留窗口标题栏与退出全屏按钮](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/fullscreen-reading.png) |
 | **界面语言菜单** | **English 界面** |
-| ![工具栏地球按钮打开的五种界面语言菜单](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/language-picker.png) | ![切换为 English 后的目录标签与提示](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/language-english.png) |
+| ![工具栏地球按钮打开的界面语言菜单，包含跟随系统与五种语言](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/language-picker.png) | ![切换为 English 后的目录标签与提示](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/docs/screenshots/language-english.png) |
 
 上面的预览来自阅读器本身（同一份真实 PDF 与同一份打包后的 Webview 代码），文档是随扩展提供的 [阅读示例.pdf](https://raw.githubusercontent.com/homzhao/honhsi_pdf/master/samples/阅读示例.pdf)；其中全屏阅读预览截自真实的 VS Code 扩展开发宿主。
 
@@ -134,9 +134,10 @@ npm run build
 
 ### 界面语言
 
-- 点击工具栏左侧的地球按钮打开语言菜单，可选择 **简体中文**、**繁體中文**、**English**、**한국어** 与 **日本語**。
+- 默认使用 **跟随系统**：尚未手动指定语言时，阅读器会自动匹配当前 VS Code / 系统语言——简体中文（`zh-CN` / `zh-Hans` / `zh-SG`）显示简体中文，繁體中文（`zh-TW` / `zh-HK` / `zh-MO` / `zh-Hant`）显示繁體中文，韩语（`ko-*`）显示 한국어，日语（`ja-*`）显示 日本語，英语及其他不支持的系统语言回退为 English。
+- 点击工具栏左侧的地球按钮打开语言菜单，可选择 **跟随系统**、**简体中文**、**繁體中文**、**English**、**한국어** 与 **日本語**。选择某个具体语言会固定为该语言；选择「跟随系统」会恢复自动匹配。
 - 切换会立即生效：工具栏提示、按钮与菜单、空状态、加载/错误/密码提示、Toast、书签操作、日期显示以及目录摘要等界面文案都会同步更新。
-- 语言选择写入用户设置 `honhsiPdf.language`（默认 `zh-CN`）；重新打开 PDF 或重启 VS Code 后会继续使用上次选择的语言。
+- 语言选择写入用户设置 `honhsiPdf.language`（默认 `auto`，即跟随系统）；重新打开 PDF 或重启 VS Code 后会继续使用上次选择的语言。
 - 语言选择也会先保存在扩展的本地状态中：刚安装或升级扩展、当前 VS Code 窗口尚未加载新的 `honhsiPdf.language` 配置清单时，切换依然会立即生效并在重载后保留；配置清单可用后会自动同步回用户设置。
 - 界面语言只改变阅读器自身的文案，不会翻译 PDF 页面内容、书签标题或生成的目录标题。
 
@@ -197,7 +198,7 @@ Honhsi PDF 会记住每份 PDF 上次所在的页码、缩放方式和缩放百�
 ```json
 {
   "honhsiPdf.theme": "auto",
-  "honhsiPdf.language": "zh-CN",
+  "honhsiPdf.language": "auto",
   "honhsiPdf.defaultZoom": "fit-width",
   "honhsiPdf.restoreLastPage": true
 }
@@ -206,7 +207,7 @@ Honhsi PDF 会记住每份 PDF 上次所在的页码、缩放方式和缩放百�
 | 设置 | 可选值 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `honhsiPdf.theme` | `auto`、`paper`、`sepia`、`warm`、`sage`、`mist`、`midnight` | `auto` | 文档的纸张与墨色。在阅读器里切换主题会写回用户设置。 |
-| `honhsiPdf.language` | `zh-CN`、`zh-TW`、`en`、`ko`、`ja` | `zh-CN` | 阅读器界面语言（简体中文、繁體中文、English、한국어、日本語）。在阅读器里切换语言会写回用户设置。 |
+| `honhsiPdf.language` | `auto`、`zh-CN`、`zh-TW`、`en`、`ko`、`ja` | `auto` | 阅读器界面语言。默认 `auto` 跟随当前 VS Code / 系统语言，自动匹配简体中文、繁體中文、English、한국어、日本語（其他语言回退 English）；在阅读器里切换语言会写回用户设置。 |
 | `honhsiPdf.defaultZoom` | `fit-width`、`fit-page` | `fit-width` | 尚未保存过阅读状态的文档首次打开时的缩放方式。 |
 | `honhsiPdf.restoreLastPage` | `true`、`false` | `true` | 重新打开 PDF 时是否回到上次的页码。关闭后仍会记住缩放方式。 |
 
@@ -234,7 +235,7 @@ Honhsi PDF 会记住每份 PDF 上次所在的页码、缩放方式和缩放百�
 - 书签仅支持单页粒度，不支持跨页选区或页内坐标。
 - 一键生成目录依赖 PDF 的文字层与字号启发式：标题与正文字号相近时可能识别不到，并自动回退到书签或页面标题；少数版式特殊的文档也可能把引文、装饰文字误判为标题。生成目录不会写回 PDF，也不会更新 PDF 自带大纲。
 - 全屏阅读通过 VS Code 的 Zen Mode / 全屏命令实现，并在全屏期间临时关闭居中布局、隐藏标签栏与面包屑以获得最大阅读区域；退出或关闭标签页时会恢复原来的布局与设置。若宿主的全屏命令不可用，会退回阅读器内的沉浸布局。
-- 界面语言仅覆盖扩展自身的界面文案；PDF 正文、文档内置大纲以及已经保存的书签/生成目录标题保持原样。
+- 界面语言仅覆盖扩展自身的界面文案；PDF 正文、文档内置大纲以及已经保存的书签/生成目录标题保持原样。`auto` 模式会优先匹配 VS Code 显示语言，其次匹配系统区域设置；不支持的系统语言会回退为 English。
 
 ## 开发与测试
 
@@ -260,7 +261,7 @@ src/
     styles.css             VS Code 变量驱动的界面样式、PDF.js 文字层、响应式布局
 dist/                      构建产物（随 VSIX 发布）：扩展、Webview、Worker、CMap、字体、WASM
 samples/                   可直接打开的示例 PDF
-tests/                     83 个单元测试、17 组浏览器端到端场景、测试夹具
+tests/                     84 个单元测试、18 组浏览器端到端场景、测试夹具
 scripts/                   示例 PDF 与图标生成工具
 docs/screenshots/          README 使用的产品截图
 ```
@@ -271,8 +272,8 @@ docs/screenshots/          README 使用的产品截图
 npm install              # 安装开发依赖
 npm run build            # esbuild：扩展 + Webview + CSS + PDF.js 运行时资源
 npm run typecheck        # 分别检查扩展宿主与 Webview（含严格模式）
-npm test                 # Vitest：83 个单元测试（状态存储、主题映射、工具函数、链接、目录生成、多语言）
-npm run test:e2e         # Playwright 驱动本机 Edge 跑 17 组真实浏览器场景
+npm test                 # Vitest：84 个单元测试（状态存储、主题映射、工具函数、链接、目录生成、多语言）
+npm run test:e2e         # Playwright 驱动本机 Edge 跑 18 组真实浏览器场景
 npm run check            # typecheck + unit tests + build
 npm run package          # 构建并生成 honhsi-pdf-0.0.3.vsix
 ```
@@ -293,6 +294,7 @@ npm run package          # 构建并生成 honhsi-pdf-0.0.3.vsix
 12. 全屏阅读的进入 / 退出、工具栏与侧栏隐藏、按宽度重排以及阅读位置保持。
 13. 一键生成目录的标题识别与换行合并、条目跳转、本地持久化、清除并恢复内置目录，以及无可识别文字时的提示。
 14. 五种界面语言的菜单切换、静态与动态文案翻译、Toast / 菜单本地化、重载持久化与恢复简体中文。
+15. 无偏好时按系统语言（简体、繁體、English、한국어、日本語及不支持语言回退 English）自动显示，以及「跟随系统」模式的重载保持。
 
 端到端场景可按名称筛选，例如只运行新增的链接场景：
 
@@ -314,7 +316,7 @@ npm run test:e2e
 - **全屏阅读**：阅读器在 Webview 内切换到全屏沉浸布局（隐藏工具栏、侧栏与遮罩），并渐进增强地调用 Fullscreen API；`Esc`、`F`、全屏按钮和原生 `fullscreenchange` 都会同步退出状态，尺寸变化通过 `ResizeObserver` 触发适合宽度 / 适合页面重排并保持阅读锚点。
 - **整屏全屏**：点击全屏后 Webview 通过 `setWindowFullscreen` 消息请扩展宿主执行 VS Code 的 Zen Mode 与全屏命令（带 `workbench.action.toggleCenteredLayout`、`zenMode.showTabs`、`breadcrumbs.enabled` 临时调整与恢复），把 VS Code 侧栏、活动栏、标签栏、状态栏和面包屑一并隐藏，使 PDF 铺满整个屏幕；退出、按 `Esc`、关闭标签页或原生全屏退出时都会恢复布局与设置。
 - **一键生成目录**：`src/shared/outline.ts` 中的纯函数把文字项按基线和列间距聚合成行，以字符数为权重估计正文字号，筛掉页眉页脚、页码、图表标题、点线与引文，按字号层级建树并合并换行标题；识别不到标题时回退到书签或页面首行标题。生成的目录经协议校验后存入 `ReaderStateStore`，并随 `init` 消息恢复。
-- **多语言界面**：`src/shared/i18n.ts` 提供 `zh-CN` / `zh-TW` / `en` / `ko` / `ja` 五份完整文案目录、语言原生名称、书签相对日期与缩放标签本地化；扩展宿主和 Webview 共用同一份目录，语言设置经 `setLanguage` / `languageChanged` 消息与 `honhsiPdf.language` 同步，阅读器切换语言时无需重载页面。
+- **多语言界面**：`src/shared/i18n.ts` 提供 `zh-CN` / `zh-TW` / `en` / `ko` / `ja` 五份完整文案目录、语言原生名称、书签相对日期、缩放标签本地化与系统区域匹配（`matchSystemLanguage` / `resolveSystemLanguage`）；扩展宿主从 `vscode.env.language` 与系统区域解析默认语言，`auto` 模式经 `setLanguage` / `languageChanged` 消息在两端同步，阅读器切换语言时无需重载页面。
 
 ## 许可
 

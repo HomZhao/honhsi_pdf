@@ -2,7 +2,13 @@
  * Interface strings for the five languages supported by Honhsi PDF.
  * Pure data and formatting helpers only: both the extension host and the webview import it.
  */
-import { DEFAULT_LANGUAGE, LANGUAGE_IDS, type LanguageId } from './protocol';
+import {
+  DEFAULT_LANGUAGE,
+  LANGUAGE_IDS,
+  isLanguageSettingId,
+  type LanguageId,
+  type LanguageSettingId,
+} from './protocol';
 
 export interface BookmarkDateMessages {
   justNow: string;
@@ -208,6 +214,7 @@ const zhCN = {
     dismiss: '关闭通知',
   },
   language: {
+    followSystem: '跟随系统',
     buttonAria: (name: string): string => `更改界面语言，当前：${name}`,
     switched: (name: string): string => `界面语言已切换为 ${name}`,
   },
@@ -426,6 +433,7 @@ const zhTW: Messages = {
     dismiss: '關閉通知',
   },
   language: {
+    followSystem: '跟隨系統',
     buttonAria: (name) => `變更介面語言，目前：${name}`,
     switched: (name) => `介面語言已切換為 ${name}`,
   },
@@ -644,6 +652,7 @@ const en: Messages = {
     dismiss: 'Dismiss notification',
   },
   language: {
+    followSystem: 'Follow system',
     buttonAria: (name) => `Change interface language, current: ${name}`,
     switched: (name) => `Interface language switched to ${name}`,
   },
@@ -862,6 +871,7 @@ const ko: Messages = {
     dismiss: '알림 닫기',
   },
   language: {
+    followSystem: '시스템 설정 따르기',
     buttonAria: (name) => `인터페이스 언어 변경, 현재: ${name}`,
     switched: (name) => `인터페이스 언어를 변경했습니다: ${name}`,
   },
@@ -1080,6 +1090,7 @@ const ja: Messages = {
     dismiss: '通知を閉じる',
   },
   language: {
+    followSystem: 'システム設定に従う',
     buttonAria: (name) => `表示言語を変更、現在：${name}`,
     switched: (name) => `表示言語を ${name} に切り替えました`,
   },
@@ -1127,22 +1138,30 @@ export function isSupportedLanguage(value: unknown): value is LanguageId {
 }
 
 export interface StoredLanguagePreference {
-  language: LanguageId;
+  /** `auto` follows the system language; otherwise the user pinned a locale. */
+  setting: LanguageSettingId;
   /** The explicit `honhsiPdf.language` setting value we last synced with, or null. */
-  configured: LanguageId | null;
+  configured: LanguageSettingId | null;
 }
 
 /** Defensively reads the local language preference saved alongside the document state. */
 export function parseStoredLanguagePreference(raw: unknown): StoredLanguagePreference | null {
-  if (isSupportedLanguage(raw)) {
-    return { language: raw, configured: null };
+  if (isLanguageSettingId(raw)) {
+    return { setting: raw, configured: null };
   }
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     const record = raw as Record<string, unknown>;
+    if (isLanguageSettingId(record.setting)) {
+      return {
+        setting: record.setting,
+        configured: isLanguageSettingId(record.configured) ? record.configured : null,
+      };
+    }
+    // Backward compatibility with the first stored format: { language, configured }.
     if (isSupportedLanguage(record.language)) {
       return {
-        language: record.language,
-        configured: isSupportedLanguage(record.configured) ? record.configured : null,
+        setting: record.language,
+        configured: isLanguageSettingId(record.configured) ? record.configured : null,
       };
     }
   }
@@ -1150,32 +1169,86 @@ export function parseStoredLanguagePreference(raw: unknown): StoredLanguagePrefe
 }
 
 /**
- * Decides the effective interface language from three inputs:
- * - `explicit`: the value explicitly stored in the `honhsiPdf.language` setting, if any;
- * - `stored`: the language remembered locally by the reader (survives a stale settings schema);
- * - `configuredDefault`: the setting's current effective value, including its default.
- * A changed explicit setting always wins; otherwise the locally remembered choice does.
+ * Matches a BCP 47 locale (for example `zh_CN`, `zh-Hant-TW`, `en-US`, `ko-KR`,
+ * `ja-JP`) against the five interface languages we ship.
+ */
+export function matchSystemLanguage(raw: unknown): LanguageId | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const tag = raw.trim().toLowerCase().replace(/_/g, '-');
+  if (!tag) {
+    return null;
+  }
+  if (tag === 'zh' || tag.startsWith('zh-')) {
+    return /(?:^|-)hant(?:-|$)|^zh-(?:tw|hk|mo)(?:-|$)/.test(tag) ? 'zh-TW' : 'zh-CN';
+  }
+  if (/^ko(?:-|$)/.test(tag)) {
+    return 'ko';
+  }
+  if (/^ja(?:-|$)/.test(tag)) {
+    return 'ja';
+  }
+  if (/^en(?:-|$)/.test(tag)) {
+    return 'en';
+  }
+  return null;
+}
+
+/** Resolves the first recognizable system locale, falling back to English. */
+export function resolveSystemLanguage(
+  candidates: readonly unknown[] | unknown,
+  fallback: LanguageId = 'en',
+): LanguageId {
+  const list = Array.isArray(candidates) ? candidates : [candidates];
+  for (const candidate of list) {
+    const matched = matchSystemLanguage(candidate);
+    if (matched) {
+      return matched;
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Decides the effective interface language from:
+ * - `explicit`: the value explicitly stored in `honhsiPdf.language`, if any;
+ * - `stored`: the choice remembered locally by the reader (survives a stale settings schema);
+ * - `systemLanguage`: the supported language matching the current system/VS Code UI.
+ * With no stored or explicit choice the reader follows the system language. A changed
+ * explicit setting always wins; otherwise the locally remembered choice does.
  */
 export function resolveLanguagePreference(input: {
-  explicit: LanguageId | null;
+  explicit: LanguageSettingId | null;
   stored: StoredLanguagePreference | null;
-  configuredDefault: unknown;
-}): { language: LanguageId; remembered: StoredLanguagePreference | null } {
-  const { explicit, stored } = input;
+  systemLanguage: LanguageId;
+}): {
+  setting: LanguageSettingId;
+  language: LanguageId;
+  remembered: StoredLanguagePreference | null;
+} {
+  const { explicit, stored, systemLanguage } = input;
+  const resolve = (setting: LanguageSettingId): LanguageId =>
+    setting === 'auto' ? systemLanguage : setting;
   if (stored) {
     if (explicit !== null && explicit !== stored.configured) {
       // settings.json was edited outside the reader since our last sync.
-      return { language: explicit, remembered: { language: explicit, configured: explicit } };
+      return {
+        setting: explicit,
+        language: resolve(explicit),
+        remembered: { setting: explicit, configured: explicit },
+      };
     }
-    return { language: stored.language, remembered: null };
+    return { setting: stored.setting, language: resolve(stored.setting), remembered: null };
   }
   if (explicit !== null) {
-    return { language: explicit, remembered: { language: explicit, configured: explicit } };
+    return {
+      setting: explicit,
+      language: resolve(explicit),
+      remembered: { setting: explicit, configured: explicit },
+    };
   }
-  const language = isSupportedLanguage(input.configuredDefault)
-    ? input.configuredDefault
-    : DEFAULT_LANGUAGE;
-  return { language, remembered: null };
+  return { setting: 'auto', language: systemLanguage, remembered: null };
 }
 
 /** Localizes the relative bookmark timestamp shown under each bookmark title. */

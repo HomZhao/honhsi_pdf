@@ -1408,6 +1408,7 @@ test('language picker translates the reader into all five languages and persists
   await page.click('#language-btn');
   await page.waitForSelector('#language-menu:not([hidden])');
   assert.deepEqual(await page.locator('.language-option-name').allTextContents(), [
+    '跟随系统',
     '简体中文',
     '繁體中文',
     'English',
@@ -1416,9 +1417,14 @@ test('language picker translates the reader into all five languages and persists
   ]);
   assert.deepEqual(
     await page.locator('.language-option').evaluateAll((nodes) => nodes.map((node) => node.dataset.languageId)),
-    ['zh-CN', 'zh-TW', 'en', 'ko', 'ja'],
+    ['auto', 'zh-CN', 'zh-TW', 'en', 'ko', 'ja'],
   );
-  assert.equal(await page.getAttribute('.language-option[data-language-id="zh-CN"]', 'aria-checked'), 'true');
+  assert.equal(await page.getAttribute('.language-option[data-language-id="auto"]', 'aria-checked'), 'true');
+  assert.equal(await page.getAttribute('.language-option[data-language-id="zh-CN"]', 'aria-checked'), 'false');
+  assert.equal(
+    (await page.locator('.language-option[data-language-id="auto"] .language-option-code').textContent()).trim(),
+    '简体中文',
+  );
 
   await page.click('.language-option[data-language-id="en"]');
   await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'en');
@@ -1437,7 +1443,7 @@ test('language picker translates the reader into all five languages and persists
   assert.equal(await page.title(), '阅读示例.pdf · Honhsi PDF');
   assert.equal(await page.evaluate(() => document.documentElement.lang), 'en');
   assert.equal(await page.evaluate(() => document.querySelector('#app').dataset.sidebarTab), 'bookmarks');
-  await waitForHost(page, () => window.__host.settings.language === 'en');
+  await waitForHost(page, () => window.__host.settings.language === 'en' && window.__host.settings.languageMode === 'en');
   await waitForToast(page, 'Interface language switched to English');
 
   // Popover menus use the new language too.
@@ -1519,6 +1525,79 @@ test('language picker translates the reader into all five languages and persists
   assert.equal((await page.locator('#zoom-label').textContent()).trim(), '适合宽度');
   assert.equal(await page.locator('.outline-summary').textContent(), '智能生成目录 · 5 个条目 · 按标题识别');
   assert.equal((await page.locator('#clear-outline-btn').textContent()).trim(), '恢复内置目录');
+  await waitForHost(page, () => window.__host.settings.languageMode === 'zh-CN');
+
+  // "Follow system" returns to the system language and is persisted as the mode.
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="auto"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'zh-CN');
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), '书签');
+  await waitForHost(page, () => window.__host.settings.languageMode === 'auto' && window.__host.settings.language === 'zh-CN');
+  await page.click('#language-btn');
+  assert.equal(await page.getAttribute('.language-option[data-language-id="auto"]', 'aria-checked'), 'true');
+  assert.equal(await page.getAttribute('.language-option[data-language-id="zh-CN"]', 'aria-checked'), 'false');
+  await page.keyboard.press('Escape');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('defaults to the current system language when no preference is saved', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const cases = [
+    { systemLanguage: 'zh-CN', expected: 'zh-CN', tab: '书签', zoom: '适合宽度', native: '简体中文' },
+    { systemLanguage: 'zh-TW', expected: 'zh-TW', tab: '書籤', zoom: '適合寬度', native: '繁體中文' },
+    { systemLanguage: 'en-US', expected: 'en', tab: 'Bookmarks', zoom: 'Fit width', native: 'English' },
+    { systemLanguage: 'ko-KR', expected: 'ko', tab: '책갈피', zoom: '너비에 맞추기', native: '한국어' },
+    { systemLanguage: 'ja-JP', expected: 'ja', tab: 'ブックマーク', zoom: '幅に合わせる', native: '日本語' },
+    { systemLanguage: 'fr-FR', expected: 'en', tab: 'Bookmarks', zoom: 'Fit width', native: 'English' },
+    { systemLanguage: 'zh_Hant_HK', expected: 'zh-TW', tab: '書籤', zoom: '適合寬度', native: '繁體中文' },
+  ];
+  for (const item of cases) {
+    const { page, errors } = await openReader(context, {
+      kind: 'dark',
+      systemLanguage: item.systemLanguage,
+    });
+    assert.equal(await page.getAttribute('#app', 'data-language'), item.expected, item.systemLanguage);
+    assert.equal(await page.evaluate(() => document.documentElement.lang), item.expected);
+    assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), item.tab);
+    assert.equal((await page.locator('#zoom-label').textContent()).trim(), item.zoom);
+    assert.ok((await page.getAttribute('#language-btn', 'aria-label')).includes(item.native));
+    await page.click('#language-btn');
+    await page.waitForSelector('#language-menu:not([hidden])');
+    assert.equal(await page.getAttribute('.language-option[data-language-id="auto"]', 'aria-checked'), 'true');
+    assert.equal(
+      (await page.locator('.language-option[data-language-id="auto"] .language-option-code').textContent()).trim(),
+      item.native,
+    );
+    await page.keyboard.press('Escape');
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+
+  // Choosing a language pins it; choosing "Follow system" returns to the system language.
+  const { page, errors } = await openReader(context, { kind: 'dark', systemLanguage: 'ko-KR' });
+  assert.equal(await page.getAttribute('#app', 'data-language'), 'ko');
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="en"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'en');
+  await waitForHost(
+    page,
+    () => window.__host.settings.languageMode === 'en' && window.__host.settings.language === 'en',
+  );
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="auto"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'ko');
+  await waitForHost(
+    page,
+    () => window.__host.settings.languageMode === 'auto' && window.__host.settings.language === 'ko',
+  );
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), '책갈피');
+
+  // Reloading while in auto mode keeps resolving the system language.
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await waitForReady(page);
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'ko');
+  assert.equal((await page.locator('#tab-bookmarks').innerText()).trim(), '책갈피');
   assert.deepEqual(errors, []);
   await context.close();
 });

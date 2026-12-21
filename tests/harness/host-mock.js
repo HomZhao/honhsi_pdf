@@ -114,6 +114,28 @@
   } catch {
     saved = {};
   }
+  const SUPPORTED_LANGUAGES = ['zh-CN', 'zh-TW', 'en', 'ko', 'ja'];
+  const LANGUAGE_SETTINGS = ['auto', ...SUPPORTED_LANGUAGES];
+  function matchSystemLanguage(raw) {
+    const tag = String(raw || '').trim().toLowerCase().replace(/_/g, '-');
+    if (!tag) return null;
+    if (tag === 'zh' || tag.startsWith('zh-')) {
+      return /(?:^|-)hant(?:-|$)|^zh-(?:tw|hk|mo)(?:-|$)/.test(tag) ? 'zh-TW' : 'zh-CN';
+    }
+    if (/^ko(?:-|$)/.test(tag)) return 'ko';
+    if (/^ja(?:-|$)/.test(tag)) return 'ja';
+    if (/^en(?:-|$)/.test(tag)) return 'en';
+    return null;
+  }
+  const systemLanguage =
+    matchSystemLanguage(params.get('systemLanguage') || 'zh-CN') || 'en';
+  const requestedMode = [
+    saved.languageMode,
+    SUPPORTED_LANGUAGES.includes(saved.language) ? saved.language : null,
+    params.get('languageMode'),
+    params.get('language'),
+  ].find((value) => LANGUAGE_SETTINGS.includes(value));
+  const languageMode = requestedMode || 'auto';
   const host = {
     file,
     kind: params.get('kind') || 'dark',
@@ -125,7 +147,9 @@
       theme: saved.theme || params.get('theme') || 'auto',
       defaultZoom: params.get('defaultZoom') === 'fit-page' ? 'fit-page' : 'fit-width',
       restoreLastPage: params.get('restore') !== '0',
-      language: saved.language || params.get('language') || 'zh-CN',
+      language: languageMode === 'auto' ? systemLanguage : languageMode,
+      languageMode,
+      systemLanguage,
     },
     view: saved.view || {
       page: Number(params.get('page') || 1),
@@ -149,6 +173,7 @@
           view: host.view,
           theme: host.settings.theme,
           language: host.settings.language,
+          languageMode: host.settings.languageMode,
           generatedOutline: host.generatedOutline,
         }),
       );
@@ -218,9 +243,22 @@
         reply({ type: 'themeChanged', theme: message.theme }, 8);
         break;
       case 'setLanguage':
-        host.settings.language = message.language;
+        host.settings.languageMode = LANGUAGE_SETTINGS.includes(message.language)
+          ? message.language
+          : 'auto';
+        host.settings.language =
+          host.settings.languageMode === 'auto'
+            ? host.settings.systemLanguage
+            : host.settings.languageMode;
         host.persist();
-        reply({ type: 'languageChanged', language: message.language }, 8);
+        reply(
+          {
+            type: 'languageChanged',
+            language: host.settings.language,
+            languageMode: host.settings.languageMode,
+          },
+          8,
+        );
         break;
       case 'addBookmark': {
         const existing = host.bookmarks.find((bookmark) => bookmark.page === message.page);

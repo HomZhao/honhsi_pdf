@@ -6,8 +6,10 @@ import {
   formatLocalizedBookmarkDate,
   getMessages,
   localizedZoomLabel,
+  matchSystemLanguage,
   parseStoredLanguagePreference,
   resolveLanguagePreference,
+  resolveSystemLanguage,
 } from '../../src/shared/i18n';
 
 function flatten(value: unknown, prefix = ''): Record<string, string> {
@@ -125,53 +127,112 @@ describe('translation catalogs', () => {
 });
 
 describe('language preference resolution', () => {
+  it('maps system and VS Code locales to the supported languages', () => {
+    expect(matchSystemLanguage('zh-CN')).toBe('zh-CN');
+    expect(matchSystemLanguage('zh_CN')).toBe('zh-CN');
+    expect(matchSystemLanguage('zh-Hans-CN')).toBe('zh-CN');
+    expect(matchSystemLanguage('zh-TW')).toBe('zh-TW');
+    expect(matchSystemLanguage('zh_Hant_TW')).toBe('zh-TW');
+    expect(matchSystemLanguage('zh-HK')).toBe('zh-TW');
+    expect(matchSystemLanguage('en-US')).toBe('en');
+    expect(matchSystemLanguage('en')).toBe('en');
+    expect(matchSystemLanguage('ko-KR')).toBe('ko');
+    expect(matchSystemLanguage('ja-JP')).toBe('ja');
+    expect(matchSystemLanguage('fr-FR')).toBeNull();
+    expect(matchSystemLanguage(undefined)).toBeNull();
+    expect(resolveSystemLanguage(['fr-FR', 'zh-TW'])).toBe('zh-TW');
+    expect(resolveSystemLanguage('de-DE')).toBe('en');
+    expect(resolveSystemLanguage(['de-DE', 'en-GB'], 'zh-CN')).toBe('en');
+  });
+
   it('parses remembered language records and rejects malformed ones', () => {
+    expect(parseStoredLanguagePreference({ setting: 'auto', configured: 'auto' })).toEqual({
+      setting: 'auto',
+      configured: 'auto',
+    });
+    // Legacy record written by the first implementation.
     expect(parseStoredLanguagePreference({ language: 'en', configured: 'zh-CN' })).toEqual({
-      language: 'en',
+      setting: 'en',
       configured: 'zh-CN',
     });
     expect(parseStoredLanguagePreference({ language: 'ko', configured: 'nope' })).toEqual({
-      language: 'ko',
+      setting: 'ko',
       configured: null,
     });
-    expect(parseStoredLanguagePreference('ja')).toEqual({ language: 'ja', configured: null });
+    expect(parseStoredLanguagePreference('ja')).toEqual({ setting: 'ja', configured: null });
+    expect(parseStoredLanguagePreference('auto')).toEqual({ setting: 'auto', configured: null });
     expect(parseStoredLanguagePreference(null)).toBeNull();
     expect(parseStoredLanguagePreference({ language: 'fr' })).toBeNull();
+    expect(parseStoredLanguagePreference({ setting: 'fr' })).toBeNull();
     expect(parseStoredLanguagePreference(['en'])).toBeNull();
   });
 
-  it('uses the setting value until the reader remembers a choice', () => {
+  it('follows the system language by default', () => {
     expect(
-      resolveLanguagePreference({ explicit: null, stored: null, configuredDefault: 'zh-CN' }),
-    ).toEqual({ language: 'zh-CN', remembered: null });
+      resolveLanguagePreference({ explicit: null, stored: null, systemLanguage: 'ko' }),
+    ).toEqual({ setting: 'auto', language: 'ko', remembered: null });
     expect(
-      resolveLanguagePreference({ explicit: 'ja', stored: null, configuredDefault: 'zh-CN' }),
-    ).toEqual({ language: 'ja', remembered: { language: 'ja', configured: 'ja' } });
+      resolveLanguagePreference({ explicit: null, stored: null, systemLanguage: 'zh-TW' }),
+    ).toEqual({ setting: 'auto', language: 'zh-TW', remembered: null });
+    expect(
+      resolveLanguagePreference({
+        explicit: 'auto',
+        stored: null,
+        systemLanguage: 'ja',
+      }),
+    ).toEqual({
+      setting: 'auto',
+      language: 'ja',
+      remembered: { setting: 'auto', configured: 'auto' },
+    });
+    expect(
+      resolveLanguagePreference({ explicit: 'ja', stored: null, systemLanguage: 'zh-CN' }),
+    ).toEqual({ setting: 'ja', language: 'ja', remembered: { setting: 'ja', configured: 'ja' } });
   });
 
   it('keeps the remembered language when the setting could not be written', () => {
     // Right after an upgrade VS Code can still cache the old manifest, so the setting
     // stays absent/default while the reader already remembered English.
-    const stored = { language: 'en' as const, configured: null };
+    const stored = { setting: 'en' as const, configured: null };
     expect(
-      resolveLanguagePreference({ explicit: null, stored, configuredDefault: 'zh-CN' }),
-    ).toEqual({ language: 'en', remembered: null });
+      resolveLanguagePreference({ explicit: null, stored, systemLanguage: 'zh-CN' }),
+    ).toEqual({ setting: 'en', language: 'en', remembered: null });
     expect(
       resolveLanguagePreference({
         explicit: 'zh-CN',
-        stored: { language: 'en', configured: 'zh-CN' },
-        configuredDefault: 'zh-CN',
+        stored: { setting: 'en', configured: 'zh-CN' },
+        systemLanguage: 'zh-CN',
       }),
-    ).toEqual({ language: 'en', remembered: null });
+    ).toEqual({ setting: 'en', language: 'en', remembered: null });
   });
 
   it('adopts an explicit setting that was edited outside the reader', () => {
     expect(
       resolveLanguagePreference({
         explicit: 'ko',
-        stored: { language: 'en', configured: 'en' },
-        configuredDefault: 'zh-CN',
+        stored: { setting: 'en', configured: 'en' },
+        systemLanguage: 'zh-CN',
       }),
-    ).toEqual({ language: 'ko', remembered: { language: 'ko', configured: 'ko' } });
+    ).toEqual({ setting: 'ko', language: 'ko', remembered: { setting: 'ko', configured: 'ko' } });
+    // Choosing "follow system" in settings switches back to the system language.
+    expect(
+      resolveLanguagePreference({
+        explicit: 'auto',
+        stored: { setting: 'en', configured: 'en' },
+        systemLanguage: 'zh-CN',
+      }),
+    ).toEqual({
+      setting: 'auto',
+      language: 'zh-CN',
+      remembered: { setting: 'auto', configured: 'auto' },
+    });
+    // A remembered auto choice resolves against the current system language each time.
+    expect(
+      resolveLanguagePreference({
+        explicit: null,
+        stored: { setting: 'auto', configured: null },
+        systemLanguage: 'ja',
+      }),
+    ).toEqual({ setting: 'auto', language: 'ja', remembered: null });
   });
 });

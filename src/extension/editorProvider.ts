@@ -1,14 +1,14 @@
 import * as vscode from 'vscode';
 import {
-  DEFAULT_LANGUAGE,
   DEFAULT_VIEW,
   isDefaultZoomMode,
-  isLanguageId,
+  isLanguageSettingId,
   isThemeId,
   isZoomMode,
   type DocumentResources,
   type HostToWebviewMessage,
   type LanguageId,
+  type LanguageSettingId,
   type ReaderSettings,
   type ReaderView,
   type ThemeId,
@@ -17,6 +17,7 @@ import {
   getMessages,
   parseStoredLanguagePreference,
   resolveLanguagePreference,
+  resolveSystemLanguage,
   type StoredLanguagePreference,
 } from '../shared/i18n';
 import { normalizeExternalLink } from '../shared/links';
@@ -62,7 +63,7 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
   ) {}
 
   /** Language explicitly present in settings.json (workspace/folder overrides first). */
-  private explicitConfiguredLanguage(): LanguageId | null {
+  private explicitConfiguredLanguage(): LanguageSettingId | null {
     try {
       const inspected = vscode.workspace.getConfiguration('honhsiPdf').inspect<unknown>('language');
       if (!inspected) {
@@ -73,7 +74,7 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         inspected.workspaceValue,
         inspected.globalValue,
       ]) {
-        if (isLanguageId(value)) {
+        if (isLanguageSettingId(value)) {
           return value;
         }
       }
@@ -87,13 +88,32 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
     return parseStoredLanguagePreference(this.context.globalState.get<unknown>(LANGUAGE_STATE_KEY));
   }
 
-  private async rememberLanguage(language: LanguageId, configured: LanguageId | null): Promise<void> {
+  private async rememberLanguage(preference: StoredLanguagePreference): Promise<void> {
     const previous = this.readStoredLanguage();
-    if (previous && previous.language === language && previous.configured === configured) {
+    if (
+      previous &&
+      previous.setting === preference.setting &&
+      previous.configured === preference.configured
+    ) {
       return;
     }
-    const record: StoredLanguagePreference = { language, configured };
-    await this.context.globalState.update(LANGUAGE_STATE_KEY, record);
+    await this.context.globalState.update(LANGUAGE_STATE_KEY, preference);
+  }
+
+  /** Best supported match for the current system / VS Code display language. */
+  private systemLanguage(): LanguageId {
+    const candidates: unknown[] = [];
+    try {
+      candidates.push(vscode.env.language);
+    } catch {
+      // vscode.env.language is always present in real VS Code builds.
+    }
+    try {
+      candidates.push(Intl.DateTimeFormat().resolvedOptions().locale);
+    } catch {
+      // Intl is optional in stripped-down runtimes.
+    }
+    return resolveSystemLanguage(candidates, 'en');
   }
 
   /**
@@ -111,19 +131,22 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
     const restoreValue = configuration.get<unknown>('restoreLastPage', true);
     const explicit = this.explicitConfiguredLanguage();
     const stored = this.readStoredLanguage();
+    const systemLanguage = this.systemLanguage();
     const resolved = resolveLanguagePreference({
       explicit,
       stored,
-      configuredDefault: configuration.get<unknown>('language', DEFAULT_LANGUAGE),
+      systemLanguage,
     });
     if (resolved.remembered) {
-      void this.rememberLanguage(resolved.remembered.language, resolved.remembered.configured);
+      void this.rememberLanguage(resolved.remembered);
     }
     return {
       theme: isThemeId(themeValue) ? themeValue : 'auto',
       defaultZoom: isDefaultZoomMode(zoomValue) ? zoomValue : 'fit-width',
       restoreLastPage: typeof restoreValue === 'boolean' ? restoreValue : true,
       language: resolved.language,
+      languageMode: resolved.setting,
+      systemLanguage,
     };
   }
 
@@ -137,17 +160,22 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       return;
     }
     const explicit = this.explicitConfiguredLanguage();
-    if (explicit === stored.language || explicit !== stored.configured) {
+    if (explicit === stored.setting || explicit !== stored.configured) {
       return;
     }
     void vscode.workspace
       .getConfiguration('honhsiPdf')
-      .update('language', stored.language, vscode.ConfigurationTarget.Global)
+      .update('language', stored.setting, vscode.ConfigurationTarget.Global)
       .then(
-        () => this.rememberLanguage(stored.language, stored.language),
+        () => this.rememberLanguage({ setting: stored.setting, configured: stored.setting }),
         (error: unknown) =>
           this.log(`Could not mirror the interface language into settings: ${String(error)}`),
       );
+  }
+
+  /** Effective interface language, used by extension-side notifications and dialogs. */
+  getCurrentLanguage(): LanguageId {
+    return this.readSettings().language;
   }
 
   openCustomDocument(
@@ -370,27 +398,33 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
           break;
         }
         case 'setLanguage': {
-          if (!isLanguageId(raw.language)) {
+          if (!isLanguageSettingId(raw.language)) {
             return;
           }
           const requested = raw.language;
-          settings = { ...settings, language: requested };
+          const systemLanguage = this.systemLanguage();
+          const effective = requested === 'auto' ? systemLanguage : requested;
+          settings = { ...settings, language: effective, languageMode: requested, systemLanguage };
           // Remember the choice locally first. This always succeeds, even when VS Code
           // still caches the previous manifest and cannot write `honhsiPdf.language`.
-          await this.rememberLanguage(requested, this.explicitConfiguredLanguage());
+          await this.rememberLanguage({ setting: requested, configured: this.explicitConfiguredLanguage() });
           try {
             await vscode.workspace
               .getConfiguration('honhsiPdf')
               .update('language', requested, vscode.ConfigurationTarget.Global);
-            await this.rememberLanguage(requested, requested);
+            await this.rememberLanguage({ setting: requested, configured: requested });
           } catch (error) {
             this.log(
               `Could not save honhsiPdf.language to user settings; keeping the local language preference: ${
                 error instanceof Error ? error.message : String(error)
               }`,
             );
-            await this.rememberLanguage(requested, this.explicitConfiguredLanguage());
+            await this.rememberLanguage({
+              setting: requested,
+              configured: this.explicitConfiguredLanguage(),
+            });
           }
+          post({ type: 'languageChanged', language: effective, languageMode: requested });
           break;
         }
         case 'setWindowFullscreen': {
@@ -505,12 +539,13 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       }
       const previousTheme: ThemeId = settings.theme;
       const previousLanguage: LanguageId = settings.language;
+      const previousMode: LanguageSettingId = settings.languageMode;
       settings = this.readSettings();
       if (ready && settings.theme !== previousTheme) {
         post({ type: 'themeChanged', theme: settings.theme });
       }
-      if (ready && settings.language !== previousLanguage) {
-        post({ type: 'languageChanged', language: settings.language });
+      if (ready && (settings.language !== previousLanguage || settings.languageMode !== previousMode)) {
+        post({ type: 'languageChanged', language: settings.language, languageMode: settings.languageMode });
       }
     });
 

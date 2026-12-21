@@ -35,7 +35,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   const openFileCommand = vscode.commands.registerCommand('honhsiPdf.openFile', async () => {
-    const messages = getMessages(vscode.workspace.getConfiguration('honhsiPdf').get<unknown>('language'));
+    const messages = getMessages(provider.getCurrentLanguage());
     const selection = await vscode.window.showOpenDialog({
       title: messages.host.openDialogTitle,
       openLabel: messages.host.openDialogLabel,

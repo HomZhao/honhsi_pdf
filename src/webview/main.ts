@@ -2,11 +2,12 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   DEFAULT_LANGUAGE,
   DEFAULT_VIEW,
-  LANGUAGE_IDS,
+  LANGUAGE_SETTING_IDS,
   MAX_TITLE_LENGTH,
   MAX_ZOOM_PERCENT,
   MIN_ZOOM_PERCENT,
   isLanguageId,
+  isLanguageSettingId,
   isThemeId,
   isZoomMode,
   type Bookmark,
@@ -14,6 +15,7 @@ import {
   type GeneratedOutline,
   type HostToWebviewMessage,
   type LanguageId,
+  type LanguageSettingId,
   type OutlineEntry,
   type ReaderSettings,
   type ReaderView,
@@ -345,6 +347,8 @@ class PdfReaderApp {
     defaultZoom: 'fit-width',
     restoreLastPage: true,
     language: DEFAULT_LANGUAGE,
+    languageMode: 'auto',
+    systemLanguage: DEFAULT_LANGUAGE,
   };
   private view: ReaderView = { ...DEFAULT_VIEW };
   private currentTheme: ThemeId = 'auto';
@@ -641,16 +645,18 @@ class PdfReaderApp {
     });
     this.dom.languageOptions.addEventListener('click', (event: MouseEvent) => {
       const target = (event.target as Element | null)?.closest<HTMLElement>('[data-language-id]');
-      const nextLanguage = target?.dataset.languageId;
-      if (!isLanguageId(nextLanguage)) {
+      const nextSetting = target?.dataset.languageId;
+      if (!isLanguageSettingId(nextSetting)) {
         return;
       }
       this.closePopover(true);
-      if (nextLanguage !== this.language || nextLanguage !== this.settings.language) {
-        this.settings = { ...this.settings, language: nextLanguage };
-        this.post({ type: 'setLanguage', language: nextLanguage });
-        this.applyLanguage(nextLanguage);
-        this.showToast(this.t.language.switched(LANGUAGE_NATIVE_NAMES[nextLanguage]));
+      if (nextSetting !== this.settings.languageMode) {
+        this.settings = { ...this.settings, languageMode: nextSetting };
+        this.post({ type: 'setLanguage', language: nextSetting });
+        const effective =
+          nextSetting === 'auto' ? this.settings.systemLanguage : nextSetting;
+        this.applyLanguage(effective);
+        this.showToast(this.t.language.switched(LANGUAGE_NATIVE_NAMES[effective]));
       }
     });
 
@@ -777,9 +783,13 @@ class PdfReaderApp {
         break;
       }
       case 'languageChanged': {
-        if (isLanguageId(raw.language) && raw.language !== this.language) {
-          this.settings = { ...this.settings, language: raw.language };
-          this.applyLanguage(raw.language);
+        const nextLanguage = isLanguageId(raw.language) ? raw.language : this.language;
+        const nextMode = isLanguageSettingId(raw.languageMode)
+          ? raw.languageMode
+          : this.settings.languageMode;
+        if (nextLanguage !== this.language || nextMode !== this.settings.languageMode) {
+          this.settings = { ...this.settings, language: nextLanguage, languageMode: nextMode };
+          this.applyLanguage(nextLanguage);
         }
         break;
       }
@@ -794,11 +804,23 @@ class PdfReaderApp {
 
   private async handleInit(message: Extract<HostToWebviewMessage, { type: 'init' }>): Promise<void> {
     this.resources = message.resources;
+    const initialLanguage = isLanguageId(message.settings?.language)
+      ? message.settings.language
+      : DEFAULT_LANGUAGE;
+    const initialMode = isLanguageSettingId(message.settings?.languageMode)
+      ? message.settings.languageMode
+      : isLanguageId(message.settings?.language)
+        ? message.settings.language
+        : 'auto';
     this.settings = {
       theme: isThemeId(message.settings?.theme) ? message.settings.theme : 'auto',
       defaultZoom: message.settings?.defaultZoom === 'fit-page' ? 'fit-page' : 'fit-width',
       restoreLastPage: message.settings?.restoreLastPage !== false,
-      language: isLanguageId(message.settings?.language) ? message.settings.language : DEFAULT_LANGUAGE,
+      language: initialLanguage,
+      languageMode: initialMode,
+      systemLanguage: isLanguageId(message.settings?.systemLanguage)
+        ? message.settings.systemLanguage
+        : initialLanguage,
     };
     this.bookmarks = sanitizeIncomingBookmarks(message.bookmarks) ?? [];
     this.generatedOutline = sanitizeGeneratedOutline(message.generatedOutline);
@@ -2410,17 +2432,26 @@ class PdfReaderApp {
 
   private renderLanguageOptions(): void {
     const fragment = document.createDocumentFragment();
-    for (const language of LANGUAGE_IDS) {
+    for (const setting of LANGUAGE_SETTING_IDS) {
+      const isAuto = setting === 'auto';
       const button = el('button', 'language-option');
       button.type = 'button';
       button.setAttribute('role', 'menuitemradio');
-      button.setAttribute('aria-checked', String(language === this.language));
-      button.dataset.languageId = language;
-      if (language === this.language) {
+      button.setAttribute('aria-checked', String(setting === this.settings.languageMode));
+      button.dataset.languageId = setting;
+      if (setting === this.settings.languageMode) {
         button.classList.add('is-active');
       }
-      const name = el('span', 'language-option-name', LANGUAGE_NATIVE_NAMES[language]);
-      const code = el('span', 'language-option-code', language);
+      const name = el(
+        'span',
+        'language-option-name',
+        isAuto ? this.t.language.followSystem : LANGUAGE_NATIVE_NAMES[setting],
+      );
+      const code = el(
+        'span',
+        'language-option-code',
+        isAuto ? LANGUAGE_NATIVE_NAMES[this.settings.systemLanguage] : setting,
+      );
       const check = el('span', 'language-option-check');
       check.innerHTML = icon('check', 15);
       button.append(name, code, check);
@@ -2435,6 +2466,7 @@ class PdfReaderApp {
     this.dom.languageBtn.setAttribute('aria-label', label);
     this.dom.languageBtn.title = label;
     this.dom.languageBtn.dataset.language = this.language;
+    this.dom.languageBtn.dataset.languageMode = this.settings.languageMode;
   }
 
   private localizeStaticShell(): void {

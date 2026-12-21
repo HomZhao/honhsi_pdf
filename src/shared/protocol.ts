@@ -14,6 +14,8 @@ export type DefaultZoomMode = (typeof DEFAULT_ZOOM_MODES)[number];
 
 export const LANGUAGE_IDS = ['zh-CN', 'zh-TW', 'en', 'ko', 'ja'] as const;
 export type LanguageId = (typeof LANGUAGE_IDS)[number];
+export const LANGUAGE_SETTING_IDS = ['auto', ...LANGUAGE_IDS] as const;
+export type LanguageSettingId = (typeof LANGUAGE_SETTING_IDS)[number];
 export const DEFAULT_LANGUAGE: LanguageId = 'zh-CN';
 
 export const MIN_ZOOM_PERCENT = 25;
@@ -46,7 +48,12 @@ export interface ReaderSettings {
   theme: ThemeId;
   defaultZoom: DefaultZoomMode;
   restoreLastPage: boolean;
+  /** Effective interface language after resolving `auto` to the system language. */
   language: LanguageId;
+  /** What the user selected: `auto` (follow the system) or a pinned locale. */
+  languageMode: LanguageSettingId;
+  /** The supported language that best matches the current system/VS Code language. */
+  systemLanguage: LanguageId;
 }
 
 /** One entry of the document table of contents (built-in or generated). */
@@ -95,6 +102,10 @@ export function isLanguageId(value: unknown): value is LanguageId {
   return typeof value === 'string' && (LANGUAGE_IDS as readonly string[]).includes(value);
 }
 
+export function isLanguageSettingId(value: unknown): value is LanguageSettingId {
+  return value === 'auto' || isLanguageId(value);
+}
+
 /** Messages sent from the extension host to the webview. */
 export type HostToWebviewMessage =
   | {
@@ -107,14 +118,14 @@ export type HostToWebviewMessage =
     }
   | { type: 'bookmarksChanged'; bookmarks: Bookmark[] }
   | { type: 'themeChanged'; theme: ThemeId }
-  | { type: 'languageChanged'; language: LanguageId }
+  | { type: 'languageChanged'; language: LanguageId; languageMode?: LanguageSettingId }
   | { type: 'hostThemeChanged' };
 
 /** Messages sent from the webview to the extension host. */
 export type WebviewToHostMessage =
   | { type: 'ready' }
   | { type: 'setTheme'; theme: ThemeId }
-  | { type: 'setLanguage'; language: LanguageId }
+  | { type: 'setLanguage'; language: LanguageSettingId }
   | { type: 'addBookmark'; page: number; title: string }
   | { type: 'renameBookmark'; id: string; title: string }
   | { type: 'removeBookmark'; id: string }
