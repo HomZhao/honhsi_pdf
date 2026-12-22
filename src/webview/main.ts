@@ -35,6 +35,35 @@ import {
   type OutlinePageText,
 } from '../shared/outline';
 import {
+  DEFAULT_HIGHLIGHT_COLOR,
+  DEFAULT_INK_COLOR,
+  DEFAULT_INK_WIDTH,
+  DEFAULT_TEXT_COLOR,
+  DEFAULT_TEXT_FONT_SIZE,
+  EDIT_COLOR_HEX,
+  EDIT_TEXT_BASELINE_RATIO,
+  EDIT_TEXT_LINE_HEIGHT,
+  HIGHLIGHT_COLORS,
+  HIGHLIGHT_OPACITY,
+  INK_COLORS,
+  INK_WIDTHS,
+  MAX_EDIT_TEXT_LENGTH,
+  MAX_INK_POINTS,
+  MAX_PDF_EDITS,
+  TEXT_COLORS,
+  TEXT_FONT_SIZES,
+  clonePdfEdits,
+  isEditorTool,
+  sanitizePdfEdits,
+  type EditColor,
+  type EditorTool,
+  type HighlightEdit,
+  type InkEdit,
+  type PdfEdit,
+  type ReplaceTextEdit,
+  type TextEdit,
+} from '../shared/edits';
+import {
   LANGUAGE_NATIVE_NAMES,
   formatLocalizedBookmarkDate,
   getMessages,
@@ -75,6 +104,7 @@ type PdfPage = Awaited<ReturnType<PdfDocument['getPage']>>;
 type PdfRenderTask = ReturnType<PdfPage['render']>;
 type PdfTextLayer = InstanceType<typeof pdfjsLib.TextLayer>;
 type PdfOutlineNode = NonNullable<Awaited<ReturnType<PdfDocument['getOutline']>>>[number];
+type PdfViewport = ReturnType<PdfPage['getViewport']>;
 
 /** PDF points are 1/72 inch; CSS pixels are 1/96 inch. 100% zoom means "actual size". */
 const PDF_TO_CSS = 96 / 72;
@@ -88,9 +118,11 @@ const AUTOSAVE_DELAY_MS = 160;
 const MAX_OUTLINE_DEPTH = 12;
 /** PDF.js `AnnotationType.LINK`. */
 const PDF_LINK_ANNOTATION = 2;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const MAX_EDIT_HISTORY = 80;
 
 type PageStatus = 'idle' | 'queued' | 'rendering' | 'rendered' | 'error';
-type SidebarTab = 'bookmarks' | 'outline';
+type SidebarTab = 'bookmarks' | 'outline' | 'edit';
 type PopoverKind = 'theme' | 'zoom' | 'language';
 
 interface PageDimensions {
@@ -103,6 +135,26 @@ interface LinkRectStyle {
   top: number;
   width: number;
   height: number;
+}
+
+interface PdfTextItemMeta {
+  str: string;
+  /** PDF.js text item transform: [a, b, c, d, x, y] in PDF user space. */
+  transform: number[];
+  width: number;
+  height: number;
+}
+
+interface ReplaceComposerTarget {
+  original: string;
+  x: number;
+  baselineY: number;
+  fontSize: number;
+  rectX: number;
+  rectY: number;
+  rectWidth: number;
+  rectHeight: number;
+  layoutWidth: number;
 }
 
 interface PageView {
@@ -119,6 +171,47 @@ interface PageView {
   canvas: HTMLCanvasElement | null;
   textLayer: HTMLDivElement | null;
   linkLayer: HTMLDivElement | null;
+  viewport: PdfViewport | null;
+  textItems: Array<PdfTextItemMeta | null> | null;
+}
+
+interface HighlightInteraction {
+  kind: 'highlight';
+  pointerId: number;
+  view: PageView;
+  viewport: PdfViewport;
+  start: [number, number];
+  current: [number, number];
+  preview: HTMLDivElement;
+}
+
+interface InkInteraction {
+  kind: 'ink';
+  pointerId: number;
+  view: PageView;
+  viewport: PdfViewport;
+  points: Array<[number, number]>;
+  path: SVGPathElement;
+}
+
+type EditInteraction = HighlightInteraction | InkInteraction;
+
+interface TextComposerState {
+  mode: 'insert' | 'replace';
+  replace: ReplaceComposerTarget | null;
+  view: PageView;
+  viewport: PdfViewport;
+  /** Top-left corner and width in PDF user-space points. */
+  x: number;
+  y: number;
+  width: number;
+  fontSize: number;
+  color: EditColor;
+  wrapper: HTMLDivElement;
+  input: HTMLTextAreaElement;
+  hint: HTMLSpanElement;
+  addButton: HTMLButtonElement;
+  cancelButton: HTMLButtonElement;
 }
 
 interface OutlineState {
@@ -172,9 +265,13 @@ interface DomRefs {
   tabs: HTMLButtonElement[];
   bookmarkTab: HTMLButtonElement;
   outlineTab: HTMLButtonElement;
+  editTab: HTMLButtonElement;
+  editCount: HTMLSpanElement;
   bookmarkCount: HTMLSpanElement;
   bookmarksPanel: HTMLElement;
   outlinePanel: HTMLElement;
+  editPanel: HTMLElement;
+  editorRoot: HTMLDivElement;
   addBookmarkBtn: HTMLButtonElement;
   bookmarksList: HTMLDivElement;
   generateOutlineBtn: HTMLButtonElement;
@@ -296,6 +393,9 @@ function buildShellMarkup(logoUri: string): string {
         <button id="tab-outline" type="button" role="tab" class="sidebar-tab" aria-selected="false" aria-controls="outline-panel" tabindex="-1">
           ${icon('list', 16)}<span data-i18n="tabOutline">目录</span>
         </button>
+        <button id="tab-edit" type="button" role="tab" class="sidebar-tab" aria-selected="false" aria-controls="edit-panel" tabindex="-1">
+          ${icon('pencil', 15)}<span data-i18n="tabEdit">编辑</span><span id="edit-count" class="tab-count" hidden>0</span>
+        </button>
       </div>
       <div class="sidebar-body">
         <section id="bookmarks-panel" class="sidebar-panel" role="tabpanel" aria-labelledby="tab-bookmarks">
@@ -312,6 +412,9 @@ function buildShellMarkup(logoUri: string): string {
             <span id="outline-progress-label" class="outline-progress-label">正在生成目录…</span>
           </div>
           <div id="outline-list" class="outline-list"></div>
+        </section>
+        <section id="edit-panel" class="sidebar-panel" role="tabpanel" aria-labelledby="tab-edit" hidden>
+          <div id="editor-root" class="editor-panel"></div>
         </section>
       </div>
       <footer class="sidebar-footer"><span class="save-dot" aria-hidden="true"></span><span data-i18n="footerPrivacy">书签与阅读进度仅保存在本机</span></footer>
@@ -394,6 +497,21 @@ class PdfReaderApp {
   private pageDetectRaf: number | null = null;
   private lastWheelZoomAt = 0;
 
+  private edits: PdfEdit[] = [];
+  private undoStack: PdfEdit[][] = [];
+  private redoStack: PdfEdit[][] = [];
+  private editorTool: EditorTool = 'select';
+  private highlightColor: EditColor = DEFAULT_HIGHLIGHT_COLOR;
+  private inkColor: EditColor = DEFAULT_INK_COLOR;
+  private inkWidth: number = DEFAULT_INK_WIDTH;
+  private textColor: EditColor = DEFAULT_TEXT_COLOR;
+  private textFontSize: number = DEFAULT_TEXT_FONT_SIZE;
+  private editSequence = 0;
+  private editInteraction: EditInteraction | null = null;
+  private textComposer: TextComposerState | null = null;
+  private documentRevision = 0;
+  private savingEdits = false;
+
   constructor() {
     this.app = byId<HTMLDivElement>('app');
     this.app.className = 'app';
@@ -417,6 +535,9 @@ class PdfReaderApp {
     this.updateFullscreenUi();
     this.updateLanguageButton();
     this.renderOutline();
+    this.app.dataset.editorTool = this.editorTool;
+    this.renderEditorPanel();
+    this.updateEditCount();
     this.observeViewport();
     this.observeHostEnvironment();
 
@@ -430,6 +551,7 @@ class PdfReaderApp {
   private cacheDom(): DomRefs {
     const bookmarkTab = byId<HTMLButtonElement>('tab-bookmarks');
     const outlineTab = byId<HTMLButtonElement>('tab-outline');
+    const editTab = byId<HTMLButtonElement>('tab-edit');
     return {
       sidebarToggle: byId('sidebar-toggle'),
       docName: byId('doc-name'),
@@ -452,12 +574,16 @@ class PdfReaderApp {
       fullscreenExit: byId('fullscreen-exit'),
       sidebar: byId('sidebar'),
       scrim: byId('sidebar-scrim'),
-      tabs: [bookmarkTab, outlineTab],
+      tabs: [bookmarkTab, outlineTab, editTab],
       bookmarkTab,
       outlineTab,
+      editTab,
+      editCount: byId('edit-count'),
       bookmarkCount: byId('bookmark-count'),
       bookmarksPanel: byId('bookmarks-panel'),
       outlinePanel: byId('outline-panel'),
+      editPanel: byId('edit-panel'),
+      editorRoot: byId('editor-root'),
       addBookmarkBtn: byId('add-bookmark-btn'),
       bookmarksList: byId('bookmarks-list'),
       generateOutlineBtn: byId('generate-outline-btn'),
@@ -483,7 +609,10 @@ class PdfReaderApp {
         return null;
       }
       const open = typeof raw.sidebarOpen === 'boolean' ? raw.sidebarOpen : null;
-      const tab = raw.sidebarTab === 'outline' || raw.sidebarTab === 'bookmarks' ? raw.sidebarTab : null;
+      const tab =
+        raw.sidebarTab === 'outline' || raw.sidebarTab === 'bookmarks' || raw.sidebarTab === 'edit'
+          ? raw.sidebarTab
+          : null;
       if (open === null && tab === null) {
         return null;
       }
@@ -603,17 +732,40 @@ class PdfReaderApp {
 
     this.dom.bookmarkTab.addEventListener('click', () => this.setSidebarTab('bookmarks'));
     this.dom.outlineTab.addEventListener('click', () => this.setSidebarTab('outline'));
+    this.dom.editTab.addEventListener('click', () => this.setSidebarTab('edit'));
     for (const tab of this.dom.tabs) {
       tab.addEventListener('keydown', (event: KeyboardEvent) => {
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
           return;
         }
         event.preventDefault();
-        const next: SidebarTab = this.sidebarTab === 'bookmarks' ? 'outline' : 'bookmarks';
+        const current = Math.max(0, this.dom.tabs.indexOf(tab));
+        const offset = event.key === 'ArrowRight' ? 1 : -1;
+        const nextIndex = (current + offset + this.dom.tabs.length) % this.dom.tabs.length;
+        const nextTab = this.dom.tabs[nextIndex]!;
+        const next = nextTab === this.dom.editTab ? 'edit' : nextTab === this.dom.outlineTab ? 'outline' : 'bookmarks';
         this.setSidebarTab(next);
-        (next === 'bookmarks' ? this.dom.bookmarkTab : this.dom.outlineTab).focus();
+        nextTab.focus();
       });
     }
+
+    this.dom.editorRoot.addEventListener('click', (event: MouseEvent) => {
+      this.handleEditorPanelClick(event);
+    });
+    this.dom.pages.addEventListener('pointerdown', (event: PointerEvent) => {
+      this.handlePagesPointerDown(event);
+    });
+    window.addEventListener('pointermove', (event: PointerEvent) => {
+      this.handleEditPointerMove(event);
+    });
+    window.addEventListener('pointerup', (event: PointerEvent) => {
+      this.handleEditPointerUp(event);
+    });
+    window.addEventListener('pointercancel', (event: PointerEvent) => {
+      if (this.editInteraction?.pointerId === event.pointerId) {
+        this.cancelEditInteraction();
+      }
+    });
 
     this.dom.bookmarksList.addEventListener('click', (event: MouseEvent) => this.handleBookmarkClick(event));
     this.dom.bookmarksList.addEventListener('keydown', (event: KeyboardEvent) =>
@@ -692,6 +844,10 @@ class PdfReaderApp {
     });
     this.dom.pages.addEventListener('click', (event: MouseEvent) => {
       const target = event.target as Element | null;
+      if (this.editorTool !== 'select') {
+        event.preventDefault();
+        return;
+      }
       const link = target?.closest<HTMLAnchorElement>('a.pdf-link');
       if (link && this.dom.pages.contains(link)) {
         event.preventDefault();
@@ -708,6 +864,9 @@ class PdfReaderApp {
     });
     this.dom.pages.addEventListener('keydown', (event: KeyboardEvent) => {
       if (event.key !== 'Enter') {
+        return;
+      }
+      if (this.editorTool !== 'select') {
         return;
       }
       const target = event.target as Element | null;
@@ -793,6 +952,22 @@ class PdfReaderApp {
         }
         break;
       }
+      case 'editsChanged': {
+        const next = sanitizePdfEdits(raw.edits);
+        if (!next) {
+          break;
+        }
+        this.replaceEditsFromHost(next);
+        if (raw.reload === true) {
+          this.documentRevision += 1;
+          void this.loadDocument();
+        }
+        break;
+      }
+      case 'editsSaved': {
+        void this.handleEditsSaved();
+        break;
+      }
       case 'hostThemeChanged': {
         this.refreshEnvironmentFromHost();
         break;
@@ -804,6 +979,7 @@ class PdfReaderApp {
 
   private async handleInit(message: Extract<HostToWebviewMessage, { type: 'init' }>): Promise<void> {
     this.resources = message.resources;
+    this.ensureEditFonts(message.resources);
     const initialLanguage = isLanguageId(message.settings?.language)
       ? message.settings.language
       : DEFAULT_LANGUAGE;
@@ -824,6 +1000,17 @@ class PdfReaderApp {
     };
     this.bookmarks = sanitizeIncomingBookmarks(message.bookmarks) ?? [];
     this.generatedOutline = sanitizeGeneratedOutline(message.generatedOutline);
+    this.edits = sanitizePdfEdits(message.edits) ?? [];
+    this.undoStack = [];
+    this.redoStack = [];
+    this.editorTool = 'select';
+    this.app.dataset.editorTool = this.editorTool;
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
+    this.textComposer = null;
+    this.savingEdits = false;
+    this.documentRevision = 0;
+    this.editSequence = this.edits.length;
     this.outlineGeneration += 1;
     this.outlineGenerating = false;
     this.setOutlineProgress(null);
@@ -854,6 +1041,32 @@ class PdfReaderApp {
     await this.loadDocument();
   }
 
+  /** Registers the bundled Noto subsets for exact multilingual text previews. */
+  private ensureEditFonts(resources: DocumentResources): void {
+    const escapeUrl = (uri: string): string => uri.replace(/["\\\r\n]/g, '');
+    const rules: string[] = [];
+    if (resources.editFontScUri) {
+      rules.push(
+        `@font-face{font-family:"Honhsi Noto Sans SC";src:url("${escapeUrl(resources.editFontScUri)}") format("woff2");font-weight:400;font-style:normal;font-display:swap;}`,
+      );
+    }
+    if (resources.editFontKrUri) {
+      rules.push(
+        `@font-face{font-family:"Honhsi Noto Sans KR";src:url("${escapeUrl(resources.editFontKrUri)}") format("woff2");font-weight:400;font-style:normal;font-display:swap;}`,
+      );
+    }
+    if (rules.length === 0) {
+      return;
+    }
+    let style = document.getElementById('honhsi-edit-fonts');
+    if (!(style instanceof HTMLStyleElement)) {
+      style = document.createElement('style');
+      style.id = 'honhsi-edit-fonts';
+      document.head.append(style);
+    }
+    style.textContent = rules.join('\n');
+  }
+
   private async loadDocument(): Promise<void> {
     const generation = ++this.loadGeneration;
     const resources = this.resources;
@@ -880,8 +1093,12 @@ class PdfReaderApp {
 
     let task: PdfLoadingTask;
     try {
+      const pdfUrl =
+        this.documentRevision > 0
+          ? `${resources.pdfUri}${resources.pdfUri.includes('?') ? '&' : '?'}honhsiRevision=${this.documentRevision}`
+          : resources.pdfUri;
       task = pdfjsLib.getDocument({
-        url: resources.pdfUri,
+        url: pdfUrl,
         cMapUrl: resources.cMapUrl,
         cMapPacked: true,
         standardFontDataUrl: resources.standardFontDataUrl,
@@ -940,6 +1157,8 @@ class PdfReaderApp {
 
   private releaseDocument(): void {
     this.renderEpoch += 1;
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
     this.pageObserver?.disconnect();
     this.pageObserver = null;
     for (const view of this.views) {
@@ -956,6 +1175,7 @@ class PdfReaderApp {
     }
     this.pendingPasswordUpdate = null;
     this.docReady = false;
+    this.savingEdits = false;
   }
 
   private async setupDocument(pdf: PdfDocument, generation: number): Promise<void> {
@@ -1005,6 +1225,7 @@ class PdfReaderApp {
     });
     this.dom.pages.replaceChildren(fragment);
     this.docReady = true;
+    this.renderEditorPanel();
     this.updateFullscreenUi();
     this.app.dataset.ready = 'true';
     this.app.dataset.totalPages = String(total);
@@ -1052,6 +1273,8 @@ class PdfReaderApp {
       canvas: null,
       textLayer: null,
       linkLayer: null,
+      viewport: null,
+      textItems: null,
     };
   }
 
@@ -1304,6 +1527,8 @@ class PdfReaderApp {
     if (!this.views.length) {
       return;
     }
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
     const scale = this.activeScale();
     this.dom.pages.style.setProperty('--page-gutter', `${this.gutter()}px`);
     for (const view of this.views) {
@@ -1338,6 +1563,12 @@ class PdfReaderApp {
 
   private cancelViewRender(view: PageView): void {
     view.renderVersion += 1;
+    if (this.editInteraction?.view === view) {
+      this.cancelEditInteraction();
+    }
+    if (this.textComposer?.view === view) {
+      this.cancelTextComposer();
+    }
     if (view.renderTask) {
       try {
         view.renderTask.cancel();
@@ -1361,8 +1592,12 @@ class PdfReaderApp {
     view.canvas = null;
     view.textLayer = null;
     view.linkLayer = null;
+    view.viewport = null;
+    view.textItems = null;
     view.el
-      .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .page-error')
+      .querySelectorAll(
+        ':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .editLayer, :scope > .edit-preview, :scope > .page-error',
+      )
       .forEach((node) => node.remove());
   }
 
@@ -1803,6 +2038,7 @@ class PdfReaderApp {
         return;
       }
       const viewport = page.getViewport({ scale: view.scale });
+      view.viewport = viewport;
       canvas = document.createElement('canvas');
       const dpr = this.computeRenderDpr(viewport);
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
@@ -1833,21 +2069,46 @@ class PdfReaderApp {
       textLayerEl.setAttribute('aria-hidden', 'false');
 
       view.el
-        .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .page-error')
+        .querySelectorAll(
+          ':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .editLayer, :scope > .edit-preview, :scope > .page-error',
+        )
         .forEach((node) => node.remove());
       view.el.append(canvas, textLayerEl);
       view.canvas = canvas;
       view.textLayer = textLayerEl;
 
       try {
+        const textContent = await page.getTextContent();
+        if (isStale()) {
+          return;
+        }
         const layer = new pdfjsLib.TextLayer({
-          textContentSource: page.streamTextContent(),
+          textContentSource: textContent,
           container: textLayerEl,
           viewport,
         });
         view.textLayerTask = layer;
         await layer.render();
         view.textLayerTask = null;
+        const divs = layer.textDivs;
+        const items = textContent.items as unknown[];
+        const meta: Array<PdfTextItemMeta | null> = [];
+        for (let index = 0; index < divs.length; index += 1) {
+          const span = divs[index];
+          const item = items[index];
+          if (!span || !isRecord(item) || typeof item.str !== 'string' || !Array.isArray(item.transform)) {
+            meta[index] = null;
+            continue;
+          }
+          span.dataset.textIndex = String(index);
+          meta[index] = {
+            str: item.str,
+            transform: item.transform.map((value) => Number(value) || 0),
+            width: typeof item.width === 'number' && Number.isFinite(item.width) ? item.width : 0,
+            height: typeof item.height === 'number' && Number.isFinite(item.height) ? item.height : 0,
+          };
+        }
+        view.textItems = meta;
       } catch (layerError) {
         view.textLayerTask = null;
         if (!isStale()) {
@@ -1871,6 +2132,7 @@ class PdfReaderApp {
       if (isStale()) {
         return;
       }
+      this.renderEditLayer(view, viewport);
       view.status = 'rendered';
       view.el.dataset.status = 'rendered';
       view.el.dataset.rendered = 'true';
@@ -1888,8 +2150,12 @@ class PdfReaderApp {
       view.canvas = null;
       view.textLayer = null;
       view.linkLayer = null;
+      view.viewport = null;
+      view.textItems = null;
       view.el
-        .querySelectorAll(':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .page-error')
+        .querySelectorAll(
+          ':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .editLayer, :scope > .edit-preview, :scope > .page-error',
+        )
         .forEach((node) => node.remove());
       this.showPageError(view, this.t.errors.pageError);
       view.status = 'error';
@@ -2134,6 +2400,1140 @@ class PdfReaderApp {
         this.jumpToPage(target, { announce: true });
       }
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // PDF editing (highlight, ink, text)
+  // ---------------------------------------------------------------------------
+
+  private setEditorTool(tool: EditorTool): void {
+    if (!isEditorTool(tool) || !this.docReady) {
+      return;
+    }
+    if (tool === this.editorTool) {
+      return;
+    }
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
+    this.editorTool = tool;
+    this.app.dataset.editorTool = tool;
+    this.app.classList.toggle('is-editing', tool !== 'select');
+    this.renderEditorPanel();
+  }
+
+  private handleEditorPanelClick(event: MouseEvent): void {
+    const target = (event.target as Element | null)?.closest<HTMLElement>('[data-editor-action]');
+    if (!target || !this.dom.editorRoot.contains(target) || (target as HTMLButtonElement).disabled) {
+      return;
+    }
+    const action = target.dataset.editorAction;
+    const value = target.dataset.editorValue;
+    switch (action) {
+      case 'tool': {
+        const tool = target.dataset.editorTool;
+        if (isEditorTool(tool)) {
+          this.setEditorTool(tool);
+        }
+        break;
+      }
+      case 'color': {
+        const palette = target.dataset.editorPalette;
+        if (typeof value !== 'string') {
+          break;
+        }
+        if (palette === 'highlight' && (HIGHLIGHT_COLORS as readonly string[]).includes(value)) {
+          this.highlightColor = value as EditColor;
+        } else if (palette === 'ink' && (INK_COLORS as readonly string[]).includes(value)) {
+          this.inkColor = value as EditColor;
+        } else if (
+          (palette === 'text' || palette === 'replace') &&
+          (TEXT_COLORS as readonly string[]).includes(value)
+        ) {
+          this.textColor = value as EditColor;
+        } else {
+          break;
+        }
+        this.renderEditorPanel();
+        this.updateOpenComposerStyle();
+        break;
+      }
+      case 'ink-width': {
+        const width = Number(value);
+        if ((INK_WIDTHS as readonly number[]).includes(width)) {
+          this.inkWidth = width;
+          this.renderEditorPanel();
+        }
+        break;
+      }
+      case 'font-size': {
+        const size = Number(value);
+        if ((TEXT_FONT_SIZES as readonly number[]).includes(size)) {
+          this.textFontSize = size;
+          this.renderEditorPanel();
+          this.updateOpenComposerStyle();
+        }
+        break;
+      }
+      case 'undo':
+        this.undoEdits();
+        break;
+      case 'redo':
+        this.redoEdits();
+        break;
+      case 'clear':
+        this.clearEdits();
+        break;
+      case 'save':
+        this.requestSaveEdits();
+        break;
+      case 'edit-goto': {
+        const edit = this.edits.find((item) => item.id === target.dataset.editId);
+        if (edit) {
+          this.jumpToPage(edit.page, { announce: true });
+        }
+        break;
+      }
+      case 'edit-delete': {
+        const id = target.dataset.editId;
+        if (id) {
+          this.deleteEdit(id);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private renderEditorPanel(): void {
+    const root = this.dom.editorRoot;
+    const active = document.activeElement;
+    const activeControl =
+      active instanceof HTMLElement && root.contains(active) ? active.dataset.editorControl ?? null : null;
+    const t = this.t.editor;
+    const fragment = document.createDocumentFragment();
+    fragment.append(el('p', 'editor-intro', t.intro));
+
+    const tools = el('div', 'editor-tools');
+    tools.setAttribute('role', 'group');
+    tools.setAttribute('aria-label', t.toolsLabel);
+    const toolIcons: Record<EditorTool, Parameters<typeof icon>[0]> = {
+      select: 'pointer',
+      highlight: 'highlighter',
+      ink: 'pencil',
+      text: 'type',
+      replace: 'replaceText',
+    };
+    for (const tool of ['select', 'highlight', 'ink', 'text', 'replace'] as const) {
+      const button = el('button', 'editor-tool');
+      button.type = 'button';
+      button.dataset.editorAction = 'tool';
+      button.dataset.editorTool = tool;
+      button.dataset.editorControl = `tool-${tool}`;
+      button.disabled = !this.docReady;
+      button.setAttribute('aria-pressed', String(this.editorTool === tool));
+      button.classList.toggle('is-active', this.editorTool === tool);
+      button.title = t.tools[tool];
+      button.innerHTML = icon(toolIcons[tool], 16);
+      button.append(el('span', 'editor-tool-label', t.tools[tool]));
+      tools.append(button);
+    }
+    fragment.append(tools);
+    fragment.append(el('p', 'editor-hint', t.hints[this.editorTool]));
+
+    if (this.editorTool !== 'select') {
+      const options = el('div', 'editor-options');
+      const colorPalette =
+        this.editorTool === 'highlight'
+          ? HIGHLIGHT_COLORS
+          : this.editorTool === 'ink'
+            ? INK_COLORS
+            : TEXT_COLORS;
+      const selectedColor =
+        this.editorTool === 'highlight'
+          ? this.highlightColor
+          : this.editorTool === 'ink'
+            ? this.inkColor
+            : this.textColor;
+      const colorRow = el('div', 'editor-option-row');
+      colorRow.append(el('span', 'editor-option-label', t.colorLabel));
+      const swatches = el('div', 'editor-swatches');
+      for (const color of colorPalette) {
+        const swatch = el('button', 'editor-swatch');
+        swatch.type = 'button';
+        swatch.dataset.editorAction = 'color';
+        swatch.dataset.editorPalette = this.editorTool;
+        swatch.dataset.editorValue = color;
+        swatch.dataset.editorControl = `color-${this.editorTool}-${color}`;
+        swatch.style.setProperty('--editor-swatch', EDIT_COLOR_HEX[color]);
+        swatch.setAttribute('aria-pressed', String(color === selectedColor));
+        swatch.setAttribute('aria-label', `${t.colorLabel}: ${t.colors[color]}`);
+        swatch.title = t.colors[color];
+        if (color === selectedColor) {
+          swatch.innerHTML = icon('check', 12);
+        }
+        swatches.append(swatch);
+      }
+      colorRow.append(swatches);
+      options.append(colorRow);
+
+      if (this.editorTool === 'ink') {
+        const strokeRow = el('div', 'editor-option-row');
+        strokeRow.append(el('span', 'editor-option-label', t.strokeLabel));
+        const sizes = el('div', 'editor-size-options');
+        const strokeLabels = [t.strokeThin, t.strokeMedium, t.strokeThick];
+        INK_WIDTHS.forEach((width, index) => {
+          const button = el('button', 'editor-size-option', strokeLabels[index]);
+          button.type = 'button';
+          button.dataset.editorAction = 'ink-width';
+          button.dataset.editorValue = String(width);
+          button.dataset.editorControl = `ink-width-${width}`;
+          button.setAttribute('aria-pressed', String(this.inkWidth === width));
+          button.classList.toggle('is-active', this.inkWidth === width);
+          button.title = `${t.strokeLabel}: ${strokeLabels[index] ?? width}`;
+          sizes.append(button);
+        });
+        strokeRow.append(sizes);
+        options.append(strokeRow);
+      } else if (this.editorTool === 'text') {
+        const sizeRow = el('div', 'editor-option-row');
+        sizeRow.append(el('span', 'editor-option-label', t.fontSizeLabel));
+        const sizes = el('div', 'editor-size-options');
+        for (const size of TEXT_FONT_SIZES) {
+          const button = el('button', 'editor-size-option', String(size));
+          button.type = 'button';
+          button.dataset.editorAction = 'font-size';
+          button.dataset.editorValue = String(size);
+          button.dataset.editorControl = `font-size-${size}`;
+          button.setAttribute('aria-pressed', String(this.textFontSize === size));
+          button.classList.toggle('is-active', this.textFontSize === size);
+          button.setAttribute('aria-label', `${t.fontSizeLabel}: ${size}`);
+          button.title = `${t.fontSizeLabel}: ${size}`;
+          sizes.append(button);
+        }
+        sizeRow.append(sizes);
+        options.append(sizeRow);
+      }
+      fragment.append(options);
+    }
+
+    const actions = el('div', 'editor-actions');
+    const actionDefs: Array<{
+      action: string;
+      label: string;
+      title: string;
+      icon: Parameters<typeof icon>[0];
+      disabled: boolean;
+      extraClass?: string;
+    }> = [
+      {
+        action: 'undo',
+        label: t.undo,
+        title: t.undoTitle,
+        icon: 'undo',
+        disabled: this.undoStack.length === 0,
+      },
+      {
+        action: 'redo',
+        label: t.redo,
+        title: t.redoTitle,
+        icon: 'redo',
+        disabled: this.redoStack.length === 0,
+      },
+      {
+        action: 'clear',
+        label: t.clear,
+        title: t.clearTitle,
+        icon: 'trash',
+        disabled: this.edits.length === 0,
+      },
+      {
+        action: 'save',
+        label: t.save,
+        title: t.saveTitle,
+        icon: 'save',
+        disabled: !this.docReady || this.savingEdits,
+        extraClass: 'editor-save',
+      },
+    ];
+    for (const def of actionDefs) {
+      const button = el('button', `editor-action${def.extraClass ? ` ${def.extraClass}` : ''}`);
+      button.type = 'button';
+      button.dataset.editorAction = def.action;
+      button.dataset.editorControl = def.action;
+      button.disabled = def.disabled;
+      button.title = def.title;
+      button.setAttribute('aria-label', def.title);
+      button.innerHTML = icon(def.icon, 15);
+      button.append(el('span', 'editor-action-label', def.label));
+      actions.append(button);
+    }
+    fragment.append(actions);
+    if (this.docReady) {
+      fragment.append(el('p', 'editor-save-hint', t.saveHint));
+    }
+
+    fragment.append(el('div', 'editor-list-title', t.listTitle(this.edits.length)));
+    if (this.edits.length === 0) {
+      const empty = el('div', 'editor-empty');
+      const art = el('div', 'editor-empty-art');
+      art.setAttribute('aria-hidden', 'true');
+      art.innerHTML = icon('pencil', 22);
+      empty.append(art, el('p', 'editor-empty-title', t.emptyTitle), el('p', 'editor-empty-text', t.emptyText));
+      fragment.append(empty);
+    } else {
+      const list = el('ul', 'editor-list');
+      for (const edit of this.edits) {
+        const item = el('li', 'editor-edit');
+        item.dataset.editId = edit.id;
+        const open = el('button', 'editor-edit-open');
+        open.type = 'button';
+        open.dataset.editorAction = 'edit-goto';
+        open.dataset.editId = edit.id;
+        open.dataset.editorControl = `goto-${edit.id}`;
+        open.title = t.jumpToEdit(edit.page);
+        open.setAttribute('aria-label', t.jumpToEdit(edit.page));
+        const kind = el('span', 'editor-edit-kind');
+        kind.style.setProperty('--editor-swatch', EDIT_COLOR_HEX[edit.color]);
+        kind.innerHTML = icon(
+          edit.type === 'highlight'
+            ? 'highlighter'
+            : edit.type === 'ink'
+              ? 'pencil'
+              : edit.type === 'replace-text'
+                ? 'replaceText'
+                : 'type',
+          14,
+        );
+        const kindLabel =
+          edit.type === 'highlight'
+            ? t.itemHighlight
+            : edit.type === 'ink'
+              ? t.itemInk
+              : edit.type === 'replace-text'
+                ? t.itemReplace
+                : t.itemText;
+        kind.append(el('span', '', kindLabel));
+        open.append(kind);
+        if (edit.type === 'text' || edit.type === 'replace-text') {
+          const previewText = edit.text.trim().length > 0 ? this.editTextPreview(edit.text) : t.itemCleared;
+          open.append(el('span', 'editor-edit-preview', previewText));
+        }
+        open.append(el('span', 'editor-edit-page', t.itemPage(edit.page)));
+        const remove = el('button', 'editor-edit-delete');
+        remove.type = 'button';
+        remove.dataset.editorAction = 'edit-delete';
+        remove.dataset.editId = edit.id;
+        remove.dataset.editorControl = `delete-${edit.id}`;
+        remove.title = t.deleteEdit;
+        remove.setAttribute('aria-label', t.deleteEdit);
+        remove.innerHTML = icon('trash', 14);
+        item.append(open, remove);
+        list.append(item);
+      }
+      fragment.append(list);
+    }
+    root.replaceChildren(fragment);
+    if (activeControl) {
+      for (const node of root.querySelectorAll<HTMLElement>('[data-editor-control]')) {
+        if (node.dataset.editorControl === activeControl) {
+          node.focus({ preventScroll: true });
+          break;
+        }
+      }
+    }
+  }
+
+  private editTextPreview(raw: string): string {
+    const compact = raw.replace(/\s+/g, ' ').trim();
+    const chars = Array.from(compact);
+    return chars.length > 34 ? `${chars.slice(0, 34).join('')}…` : compact;
+  }
+
+  private updateEditCount(): void {
+    this.dom.editCount.textContent = String(this.edits.length);
+    this.dom.editCount.hidden = this.edits.length === 0;
+    this.app.dataset.editCount = String(this.edits.length);
+  }
+
+  private createEditId(kind: string): string {
+    let id = '';
+    do {
+      this.editSequence += 1;
+      id = `${kind}-${Date.now().toString(36)}-${this.editSequence}`;
+    } while (this.edits.some((edit) => edit.id === id));
+    return id;
+  }
+
+  private applyEditMutation(
+    next: PdfEdit[],
+    options: { history?: boolean; notifyHost?: boolean } = {},
+  ): void {
+    if (next.length > MAX_PDF_EDITS) {
+      this.showToast(this.t.editor.maxEditsToast);
+      return;
+    }
+    if (options.history !== false) {
+      this.undoStack.push(clonePdfEdits(this.edits));
+      if (this.undoStack.length > MAX_EDIT_HISTORY) {
+        this.undoStack.shift();
+      }
+      this.redoStack = [];
+    }
+    this.edits = next;
+    this.refreshEditLayers();
+    this.updateEditCount();
+    this.renderEditorPanel();
+    if (options.notifyHost !== false) {
+      this.post({ type: 'updateEdits', edits: clonePdfEdits(this.edits) });
+    }
+  }
+
+  private addEdit(edit: PdfEdit): void {
+    if (this.edits.length >= MAX_PDF_EDITS) {
+      this.showToast(this.t.editor.maxEditsToast);
+      return;
+    }
+    this.applyEditMutation([...this.edits, edit]);
+  }
+
+  private undoEdits(): void {
+    this.cancelEditInteraction();
+    const previous = this.undoStack.pop();
+    if (!previous) {
+      return;
+    }
+    this.redoStack.push(clonePdfEdits(this.edits));
+    this.edits = previous;
+    this.refreshEditLayers();
+    this.updateEditCount();
+    this.renderEditorPanel();
+    this.post({ type: 'updateEdits', edits: clonePdfEdits(this.edits) });
+  }
+
+  private redoEdits(): void {
+    this.cancelEditInteraction();
+    const next = this.redoStack.pop();
+    if (!next) {
+      return;
+    }
+    this.undoStack.push(clonePdfEdits(this.edits));
+    this.edits = next;
+    this.refreshEditLayers();
+    this.updateEditCount();
+    this.renderEditorPanel();
+    this.post({ type: 'updateEdits', edits: clonePdfEdits(this.edits) });
+  }
+
+  private clearEdits(): void {
+    if (this.edits.length === 0) {
+      return;
+    }
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
+    this.applyEditMutation([], { history: true });
+    const t = this.t.editor;
+    this.showToast(t.clearedToast, {
+      actionLabel: t.undo,
+      onAction: () => this.undoEdits(),
+    });
+  }
+
+  private deleteEdit(id: string): void {
+    const next = this.edits.filter((edit) => edit.id !== id);
+    if (next.length === this.edits.length) {
+      return;
+    }
+    this.applyEditMutation(next, { history: true });
+    const t = this.t.editor;
+    this.showToast(t.deletedToast, {
+      actionLabel: t.undo,
+      onAction: () => this.undoEdits(),
+    });
+  }
+
+  private requestSaveEdits(): void {
+    if (!this.docReady || this.savingEdits) {
+      return;
+    }
+    if (this.textComposer) {
+      this.commitTextComposer();
+    }
+    this.savingEdits = true;
+    this.renderEditorPanel();
+    this.post({ type: 'requestSave' });
+    window.setTimeout(() => {
+      if (this.savingEdits) {
+        this.savingEdits = false;
+        this.renderEditorPanel();
+      }
+    }, 4000);
+  }
+
+  private async handleEditsSaved(): Promise<void> {
+    this.savingEdits = false;
+    this.edits = [];
+    this.undoStack = [];
+    this.redoStack = [];
+    this.editorTool = 'select';
+    this.app.dataset.editorTool = this.editorTool;
+    this.app.classList.remove('is-editing');
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
+    this.updateEditCount();
+    this.refreshEditLayers();
+    this.renderEditorPanel();
+    this.documentRevision += 1;
+    await this.loadDocument();
+    this.showToast(this.t.editor.savedToast);
+  }
+
+  private replaceEditsFromHost(next: PdfEdit[]): void {
+    this.edits = next;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.editorTool = 'select';
+    this.app.dataset.editorTool = this.editorTool;
+    this.app.classList.remove('is-editing');
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
+    this.refreshEditLayers();
+    this.updateEditCount();
+    this.renderEditorPanel();
+  }
+
+  private refreshEditLayers(): void {
+    for (const view of this.views) {
+      if (view.viewport && view.status === 'rendered') {
+        this.renderEditLayer(view, view.viewport);
+      } else {
+        view.el.querySelector(':scope > .editLayer')?.remove();
+      }
+    }
+  }
+
+  private placePdfRect(
+    node: HTMLElement,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    viewport: PdfViewport,
+  ): void {
+    const [ax, ay] = viewport.convertToViewportPoint(x, y);
+    const [bx, by] = viewport.convertToViewportPoint(x + width, y + height);
+    node.style.left = `${Math.min(ax, bx)}px`;
+    node.style.top = `${Math.min(ay, by)}px`;
+    node.style.width = `${Math.abs(bx - ax)}px`;
+    node.style.height = `${Math.abs(by - ay)}px`;
+  }
+
+  private pdfPointsToSvgPath(points: ReadonlyArray<readonly [number, number]>, viewport: PdfViewport): string {
+    if (points.length === 0) {
+      return '';
+    }
+    const parts: string[] = [];
+    points.forEach((point, index) => {
+      const [x, y] = viewport.convertToViewportPoint(point[0], point[1]);
+      const px = Math.round(x * 100) / 100;
+      const py = Math.round(y * 100) / 100;
+      parts.push(`${index === 0 ? 'M' : 'L'} ${px} ${py}`);
+    });
+    if (points.length === 1) {
+      parts.push('l 0.01 0');
+    }
+    return parts.join(' ');
+  }
+
+  /** Builds the DOM preview of every draft edit on a rendered page. */
+  private renderEditLayer(view: PageView, viewport: PdfViewport): void {
+    view.el.querySelector(':scope > .editLayer')?.remove();
+    const pageEdits = this.edits.filter((edit) => edit.page === view.number);
+    if (pageEdits.length === 0) {
+      return;
+    }
+    const layer = el('div', 'editLayer');
+    layer.setAttribute('aria-hidden', 'true');
+    let svg: SVGSVGElement | null = null;
+    for (const edit of pageEdits) {
+      if (edit.type === 'highlight') {
+        const node = el('div', 'edit-highlight');
+        node.dataset.editId = edit.id;
+        node.style.backgroundColor = EDIT_COLOR_HEX[edit.color];
+        node.style.opacity = String(HIGHLIGHT_OPACITY);
+        this.placePdfRect(node, edit.x, edit.y, edit.width, edit.height, viewport);
+        layer.append(node);
+      } else if (edit.type === 'ink') {
+        if (!svg) {
+          svg = document.createElementNS(SVG_NS, 'svg');
+          svg.setAttribute('class', 'edit-ink-layer');
+          svg.setAttribute('aria-hidden', 'true');
+          svg.setAttribute('viewBox', `0 0 ${viewport.width} ${viewport.height}`);
+          layer.append(svg);
+        }
+        const path = document.createElementNS(SVG_NS, 'path');
+        path.setAttribute('d', this.pdfPointsToSvgPath(edit.points, viewport));
+        path.setAttribute('fill', 'none');
+        path.setAttribute('stroke', EDIT_COLOR_HEX[edit.color]);
+        path.setAttribute('stroke-width', String(Math.max(0.5, edit.width * view.scale)));
+        path.setAttribute('stroke-linecap', 'round');
+        path.setAttribute('stroke-linejoin', 'round');
+        svg.append(path);
+      } else if (edit.type === 'text') {
+        const node = el('div', 'edit-text');
+        node.dataset.editId = edit.id;
+        node.textContent = edit.text;
+        const [left, top] = viewport.convertToViewportPoint(edit.x, edit.y);
+        node.style.left = `${left}px`;
+        node.style.top = `${top}px`;
+        node.style.width = `${edit.width * view.scale}px`;
+        node.style.fontSize = `${edit.fontSize * view.scale}px`;
+        node.style.color = EDIT_COLOR_HEX[edit.color];
+        layer.append(node);
+      } else {
+        const cover = el('div', 'edit-replace-cover');
+        cover.dataset.editId = edit.id;
+        this.placePdfRect(cover, edit.rectX, edit.rectY, edit.rectWidth, edit.rectHeight, viewport);
+        layer.append(cover);
+        if (edit.text.trim().length > 0) {
+          const node = el('div', 'edit-text edit-replace-text');
+          node.dataset.editId = edit.id;
+          node.textContent = edit.text;
+          const topPdf = edit.baselineY + edit.fontSize * EDIT_TEXT_BASELINE_RATIO;
+          const [left, top] = viewport.convertToViewportPoint(edit.x, topPdf);
+          node.style.left = `${left}px`;
+          node.style.top = `${top}px`;
+          node.style.width = `${edit.width * view.scale}px`;
+          node.style.fontSize = `${edit.fontSize * view.scale}px`;
+          node.style.color = EDIT_COLOR_HEX[edit.color];
+          layer.append(node);
+        }
+      }
+    }
+    view.el.append(layer);
+  }
+
+  private clientToPdfPoint(
+    view: PageView,
+    viewport: PdfViewport,
+    clientX: number,
+    clientY: number,
+  ): [number, number] {
+    const rect = view.el.getBoundingClientRect();
+    const localX = clampNumber(clientX - rect.left, 0, rect.width);
+    const localY = clampNumber(clientY - rect.top, 0, rect.height);
+    const [x, y] = viewport.convertToPdfPoint(localX, localY);
+    return [x, y];
+  }
+
+  private handlePagesPointerDown(event: PointerEvent): void {
+    if (!this.docReady || this.editorTool === 'select' || event.button !== 0 || this.editInteraction) {
+      return;
+    }
+    const target = event.target as Element | null;
+    if (!target || target.closest('.text-composer')) {
+      return;
+    }
+    const pageEl = target.closest<HTMLElement>('.pdf-page');
+    if (!pageEl || !this.dom.pages.contains(pageEl)) {
+      return;
+    }
+    const view = this.views[Number(pageEl.dataset.page) - 1];
+    const viewport = view?.viewport;
+    if (!view || !viewport || view.status !== 'rendered') {
+      return;
+    }
+    if (this.editorTool === 'replace') {
+      const span = target.closest<HTMLElement>('.textLayer span[data-text-index]');
+      if (!span) {
+        this.showToast(this.t.editor.selectTextToReplace);
+        return;
+      }
+      event.preventDefault();
+      this.openReplaceComposer(view, viewport, span);
+      return;
+    }
+    event.preventDefault();
+    const point = this.clientToPdfPoint(view, viewport, event.clientX, event.clientY);
+    if (this.editorTool === 'text') {
+      this.openTextComposer(view, viewport, point[0], point[1]);
+      return;
+    }
+    if (this.editorTool === 'highlight') {
+      const preview = el('div', 'edit-highlight edit-preview');
+      preview.style.backgroundColor = EDIT_COLOR_HEX[this.highlightColor];
+      preview.style.opacity = String(HIGHLIGHT_OPACITY);
+      view.el.append(preview);
+      this.editInteraction = {
+        kind: 'highlight',
+        pointerId: event.pointerId,
+        view,
+        viewport,
+        start: point,
+        current: point,
+        preview,
+      };
+      return;
+    }
+    if (this.editorTool === 'ink') {
+      const svg = document.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('class', 'edit-ink-layer edit-preview');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('viewBox', `0 0 ${viewport.width} ${viewport.height}`);
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', EDIT_COLOR_HEX[this.inkColor]);
+      path.setAttribute('stroke-width', String(Math.max(0.5, this.inkWidth * view.scale)));
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.append(path);
+      view.el.append(svg);
+      const points: Array<[number, number]> = [[point[0], point[1]]];
+      path.setAttribute('d', this.pdfPointsToSvgPath(points, viewport));
+      this.editInteraction = {
+        kind: 'ink',
+        pointerId: event.pointerId,
+        view,
+        viewport,
+        points,
+        path,
+      };
+    }
+  }
+
+  private handleEditPointerMove(event: PointerEvent): void {
+    const interaction = this.editInteraction;
+    if (!interaction || event.pointerId !== interaction.pointerId) {
+      return;
+    }
+    event.preventDefault();
+    const point = this.clientToPdfPoint(interaction.view, interaction.viewport, event.clientX, event.clientY);
+    if (interaction.kind === 'highlight') {
+      interaction.current = point;
+      const x = Math.min(interaction.start[0], point[0]);
+      const y = Math.min(interaction.start[1], point[1]);
+      const width = Math.abs(point[0] - interaction.start[0]);
+      const height = Math.abs(point[1] - interaction.start[1]);
+      this.placePdfRect(interaction.preview, x, y, width, height, interaction.viewport);
+      return;
+    }
+    const last = interaction.points[interaction.points.length - 1];
+    if (!last) {
+      return;
+    }
+    const minDistance = 0.75 / Math.max(0.1, interaction.view.scale);
+    if (Math.hypot(point[0] - last[0], point[1] - last[1]) < minDistance) {
+      return;
+    }
+    if (interaction.points.length < MAX_INK_POINTS) {
+      interaction.points.push(point);
+      interaction.path.setAttribute('d', this.pdfPointsToSvgPath(interaction.points, interaction.viewport));
+    }
+  }
+
+  private handleEditPointerUp(event: PointerEvent): void {
+    const interaction = this.editInteraction;
+    if (!interaction || event.pointerId !== interaction.pointerId) {
+      return;
+    }
+    if (interaction.kind === 'highlight') {
+      const point = this.clientToPdfPoint(
+        interaction.view,
+        interaction.viewport,
+        event.clientX,
+        event.clientY,
+      );
+      interaction.current = point;
+      const x = Math.min(interaction.start[0], point[0]);
+      const y = Math.min(interaction.start[1], point[1]);
+      const width = Math.abs(point[0] - interaction.start[0]);
+      const height = Math.abs(point[1] - interaction.start[1]);
+      const page = interaction.view.number;
+      this.cancelEditInteraction();
+      if (width >= 1 && height >= 1) {
+        const edit: HighlightEdit = {
+          id: this.createEditId('highlight'),
+          type: 'highlight',
+          page,
+          x,
+          y,
+          width,
+          height,
+          color: this.highlightColor,
+        };
+        this.addEdit(edit);
+      }
+      return;
+    }
+    const point = this.clientToPdfPoint(interaction.view, interaction.viewport, event.clientX, event.clientY);
+    const last = interaction.points[interaction.points.length - 1];
+    if (last && interaction.points.length < MAX_INK_POINTS) {
+      const minDistance = 0.2 / Math.max(0.1, interaction.view.scale);
+      if (Math.hypot(point[0] - last[0], point[1] - last[1]) >= minDistance) {
+        interaction.points.push(point);
+      }
+    }
+    const page = interaction.view.number;
+    const points = interaction.points.map((entry) => [entry[0], entry[1]] as [number, number]);
+    this.cancelEditInteraction();
+    if (points.length >= 1) {
+      const edit: InkEdit = {
+        id: this.createEditId('ink'),
+        type: 'ink',
+        page,
+        points,
+        color: this.inkColor,
+        width: this.inkWidth,
+      };
+      this.addEdit(edit);
+    }
+  }
+
+  private cancelEditInteraction(): void {
+    const interaction = this.editInteraction;
+    if (!interaction) {
+      return;
+    }
+    this.editInteraction = null;
+    if (interaction.kind === 'highlight') {
+      interaction.preview.remove();
+    } else {
+      interaction.path.parentElement?.remove();
+    }
+  }
+
+  private openTextComposer(view: PageView, viewport: PdfViewport, pdfX: number, pdfY: number): void {
+    if (this.editorTool !== 'text') {
+      return;
+    }
+    if (viewport.rotation !== 0) {
+      this.showToast(this.t.editor.rotatedTextUnsupported);
+      return;
+    }
+    if (this.edits.length >= MAX_PDF_EDITS) {
+      this.showToast(this.t.editor.maxEditsToast);
+      return;
+    }
+    this.cancelTextComposer();
+    const t = this.t.editor;
+    const pageWidth = view.dims.width;
+    const pageHeight = view.dims.height;
+    const boxWidth = Math.min(280, Math.max(48, pageWidth - 24));
+    const x = clampNumber(pdfX, 12, Math.max(12, pageWidth - boxWidth - 12));
+    const fontSize = this.textFontSize;
+    // Keep the composer (three input rows + footer) inside the page when clicking near the bottom.
+    const estimatedCssHeight = fontSize * view.scale * (EDIT_TEXT_LINE_HEIGHT * 3) + 86;
+    const estimatedPdfHeight = estimatedCssHeight / Math.max(0.1, view.scale);
+    const minY = Math.min(pageHeight - 12, estimatedPdfHeight + 4);
+    const y = clampNumber(pdfY, minY, Math.max(minY, pageHeight - 12));
+    const [left, top] = viewport.convertToViewportPoint(x, y);
+
+    const wrapper = el('div', 'text-composer');
+    wrapper.dataset.page = String(view.number);
+    wrapper.style.left = `${left}px`;
+    wrapper.style.top = `${top}px`;
+    wrapper.style.width = `${Math.max(80, boxWidth * view.scale)}px`;
+
+    const input = el('textarea', 'text-composer-input');
+    input.rows = 3;
+    input.maxLength = MAX_EDIT_TEXT_LENGTH;
+    input.placeholder = t.composerPlaceholder;
+    input.setAttribute('aria-label', t.composerAria);
+    input.style.fontSize = `${fontSize * view.scale}px`;
+    input.style.color = EDIT_COLOR_HEX[this.textColor];
+
+    const footer = el('div', 'text-composer-footer');
+    const hint = el('span', 'text-composer-hint', t.composerHint);
+    const buttons = el('div', 'text-composer-buttons');
+    const cancelButton = el('button', 'btn-secondary btn-small text-composer-cancel', t.composerCancel);
+    cancelButton.type = 'button';
+    const addButton = el('button', 'btn-primary btn-small text-composer-add', t.composerAdd);
+    addButton.type = 'button';
+    buttons.append(cancelButton, addButton);
+    footer.append(hint, buttons);
+    wrapper.append(input, footer);
+
+    wrapper.addEventListener('pointerdown', (event: PointerEvent) => event.stopPropagation());
+    input.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancelTextComposer();
+        return;
+      }
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.commitTextComposer();
+      }
+    });
+    cancelButton.addEventListener('click', (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.cancelTextComposer();
+    });
+    addButton.addEventListener('click', (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.commitTextComposer();
+    });
+
+    this.textComposer = {
+      mode: 'insert',
+      replace: null,
+      view,
+      viewport,
+      x,
+      y,
+      width: boxWidth,
+      fontSize,
+      color: this.textColor,
+      wrapper,
+      input,
+      hint,
+      addButton,
+      cancelButton,
+    };
+    view.el.append(wrapper);
+    input.focus({ preventScroll: true });
+  }
+
+  /**
+   * Opens the composer above an existing text item. On save the host removes the original
+   * text operators and writes the replacement at the original baseline.
+   */
+  private openReplaceComposer(view: PageView, viewport: PdfViewport, span: HTMLElement): void {
+    if (this.editorTool !== 'replace') {
+      return;
+    }
+    if (viewport.rotation !== 0) {
+      this.showToast(this.t.editor.rotatedTextUnsupported);
+      return;
+    }
+    if (this.edits.length >= MAX_PDF_EDITS) {
+      this.showToast(this.t.editor.maxEditsToast);
+      return;
+    }
+    const index = Number(span.dataset.textIndex);
+    const item = Number.isInteger(index) ? view.textItems?.[index] ?? null : null;
+    if (!item || item.str.trim().length === 0) {
+      this.showToast(this.t.editor.selectTextToReplace);
+      return;
+    }
+    const [a, b, c, d, e, f] = item.transform;
+    if (
+      a === undefined ||
+      b === undefined ||
+      c === undefined ||
+      d === undefined ||
+      e === undefined ||
+      f === undefined ||
+      Math.abs(b) > 0.01 ||
+      Math.abs(c) > 0.01 ||
+      a <= 0 ||
+      d <= 0
+    ) {
+      this.showToast(this.t.editor.rotatedTextUnsupported);
+      return;
+    }
+    this.cancelTextComposer();
+    this.cancelEditInteraction();
+    const t = this.t.editor;
+    const fontSize = Math.max(3, Math.abs(d));
+    const originalWidth = Math.max(item.width, fontSize * 0.4);
+    const rectX = e - 1.5;
+    const rectY = f - fontSize * 0.35;
+    const rectWidth = originalWidth + 3;
+    const rectHeight = fontSize * 1.45;
+    const pageWidth = view.dims.width;
+    const layoutWidth = Math.max(originalWidth, Math.min(260, Math.max(40, pageWidth - e - 12)));
+    const topPdf = f + fontSize * EDIT_TEXT_BASELINE_RATIO;
+    const [left, top] = viewport.convertToViewportPoint(e, topPdf);
+
+    const wrapper = el('div', 'text-composer text-composer-replace');
+    wrapper.dataset.page = String(view.number);
+    wrapper.style.left = `${left}px`;
+    wrapper.style.top = `${top}px`;
+    wrapper.style.width = `${Math.max(180, layoutWidth * view.scale)}px`;
+
+    const input = el('textarea', 'text-composer-input');
+    input.rows = 3;
+    input.maxLength = MAX_EDIT_TEXT_LENGTH;
+    input.spellcheck = false;
+    input.value = item.str;
+    input.setAttribute('aria-label', t.replaceAria);
+    input.style.fontSize = `${Math.min(Math.max(12, fontSize * view.scale), 28)}px`;
+    input.style.color = EDIT_COLOR_HEX[this.textColor];
+
+    const footer = el('div', 'text-composer-footer');
+    const hint = el('span', 'text-composer-hint', t.replaceHint);
+    const buttons = el('div', 'text-composer-buttons');
+    const cancelButton = el('button', 'btn-secondary btn-small text-composer-cancel', t.composerCancel);
+    cancelButton.type = 'button';
+    const addButton = el('button', 'btn-primary btn-small text-composer-add', t.replaceAction);
+    addButton.type = 'button';
+    buttons.append(cancelButton, addButton);
+    footer.append(hint, buttons);
+    wrapper.append(input, footer);
+
+    wrapper.addEventListener('pointerdown', (event: PointerEvent) => event.stopPropagation());
+    input.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.cancelTextComposer();
+        return;
+      }
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.commitTextComposer();
+      }
+    });
+    cancelButton.addEventListener('click', (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.cancelTextComposer();
+    });
+    addButton.addEventListener('click', (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.commitTextComposer();
+    });
+
+    this.textComposer = {
+      mode: 'replace',
+      replace: {
+        original: item.str,
+        x: e,
+        baselineY: f,
+        fontSize,
+        rectX,
+        rectY,
+        rectWidth,
+        rectHeight,
+        layoutWidth,
+      },
+      view,
+      viewport,
+      x: e,
+      y: topPdf,
+      width: layoutWidth,
+      fontSize,
+      color: this.textColor,
+      wrapper,
+      input,
+      hint,
+      addButton,
+      cancelButton,
+    };
+    view.el.append(wrapper);
+    input.focus({ preventScroll: true });
+    input.select();
+  }
+
+  private updateOpenComposerStyle(): void {
+    const composer = this.textComposer;
+    if (!composer) {
+      return;
+    }
+    composer.color = this.textColor;
+    if (composer.mode === 'insert') {
+      composer.fontSize = this.textFontSize;
+      composer.input.style.fontSize = `${this.textFontSize * composer.view.scale}px`;
+    } else {
+      composer.input.style.fontSize = `${Math.min(Math.max(12, composer.fontSize * composer.view.scale), 28)}px`;
+    }
+    composer.input.style.color = EDIT_COLOR_HEX[this.textColor];
+  }
+
+  private refreshTextComposerLanguage(): void {
+    const composer = this.textComposer;
+    if (!composer) {
+      return;
+    }
+    const t = this.t.editor;
+    const replacing = composer.mode === 'replace';
+    composer.input.placeholder = replacing ? '' : t.composerPlaceholder;
+    composer.input.setAttribute('aria-label', replacing ? t.replaceAria : t.composerAria);
+    composer.hint.textContent = replacing ? t.replaceHint : t.composerHint;
+    composer.addButton.textContent = replacing ? t.replaceAction : t.composerAdd;
+    composer.cancelButton.textContent = t.composerCancel;
+    composer.addButton.title = replacing ? t.replaceAction : t.composerAdd;
+    composer.cancelButton.title = t.composerCancel;
+  }
+
+  private commitTextComposer(): void {
+    const composer = this.textComposer;
+    if (!composer) {
+      return;
+    }
+    let text = composer.input.value.replace(/\r\n?/g, '\n').trim();
+    let truncated = false;
+    const chars = Array.from(text);
+    if (chars.length > MAX_EDIT_TEXT_LENGTH) {
+      text = chars.slice(0, MAX_EDIT_TEXT_LENGTH).join('');
+      truncated = true;
+    }
+    const hasAstral = /[\u{10000}-\u{10FFFF}]/u.test(text);
+    this.cancelTextComposer();
+    if (composer.mode === 'replace' && composer.replace) {
+      const target = composer.replace;
+      if (text === target.original.trim()) {
+        return;
+      }
+      const edit: ReplaceTextEdit = {
+        id: this.createEditId('replace'),
+        type: 'replace-text',
+        page: composer.view.number,
+        x: target.x,
+        baselineY: target.baselineY,
+        width: target.layoutWidth,
+        fontSize: target.fontSize,
+        color: composer.color,
+        text,
+        rectX: target.rectX,
+        rectY: target.rectY,
+        rectWidth: target.rectWidth,
+        rectHeight: target.rectHeight,
+      };
+      this.addEdit(edit);
+      if (truncated) {
+        this.showToast(this.t.editor.textTooLongToast);
+      } else if (hasAstral) {
+        this.showToast(this.t.editor.unsupportedGlyph);
+      }
+      return;
+    }
+    if (text.trim().length === 0) {
+      return;
+    }
+    const edit: TextEdit = {
+      id: this.createEditId('text'),
+      type: 'text',
+      page: composer.view.number,
+      x: composer.x,
+      y: composer.y,
+      width: composer.width,
+      fontSize: composer.fontSize,
+      color: composer.color,
+      text,
+    };
+    this.addEdit(edit);
+    if (truncated) {
+      this.showToast(this.t.editor.textTooLongToast);
+    } else if (hasAstral) {
+      this.showToast(this.t.editor.unsupportedGlyph);
+    }
+  }
+
+  private cancelTextComposer(): void {
+    const composer = this.textComposer;
+    if (!composer) {
+      return;
+    }
+    this.textComposer = null;
+    composer.wrapper.remove();
   }
 
   // ---------------------------------------------------------------------------
@@ -2521,6 +3921,9 @@ class PdfReaderApp {
     this.updateBookmarkControls();
     this.updateFullscreenUi();
     this.updateOutlineControls();
+    this.refreshTextComposerLanguage();
+    this.renderEditorPanel();
+    this.updateEditCount();
     this.setSidebarOpen(this.sidebarOpen, false);
     this.renderBookmarks();
     this.renderOutline();
@@ -2540,16 +3943,38 @@ class PdfReaderApp {
       }
       return;
     }
+    if (event.key === 'Escape' && this.textComposer) {
+      event.preventDefault();
+      this.cancelTextComposer();
+      return;
+    }
+    if (event.key === 'Escape' && this.editInteraction) {
+      event.preventDefault();
+      this.cancelEditInteraction();
+      return;
+    }
     const target = event.target;
     const typing =
       target instanceof HTMLInputElement ||
       target instanceof HTMLTextAreaElement ||
       target instanceof HTMLSelectElement ||
       (target instanceof HTMLElement && target.isContentEditable);
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      if (this.docReady) {
+        this.requestSaveEdits();
+      }
+      return;
+    }
     if (event.key === 'Escape') {
       if (this.fullscreen) {
         event.preventDefault();
         this.setFullscreen(false, { restoreFocus: true });
+        return;
+      }
+      if (!typing && this.editorTool !== 'select') {
+        event.preventDefault();
+        this.setEditorTool('select');
         return;
       }
       if (!typing && this.sidebarOpen && window.innerWidth <= 760) {
@@ -2559,6 +3984,23 @@ class PdfReaderApp {
     }
     if (typing) {
       return;
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+      const key = event.key.toLowerCase();
+      if (key === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) {
+          this.redoEdits();
+        } else {
+          this.undoEdits();
+        }
+        return;
+      }
+      if (key === 'y') {
+        event.preventDefault();
+        this.redoEdits();
+        return;
+      }
     }
     if (event.altKey && !event.ctrlKey && !event.metaKey) {
       if (event.key === 'ArrowLeft') {
@@ -2686,6 +4128,14 @@ class PdfReaderApp {
     this.dom.sidebarToggle.setAttribute('aria-label', label);
     this.dom.sidebarToggle.title = label;
     this.updateScrimVisibility();
+    if (!open && this.editorTool !== 'select') {
+      this.cancelEditInteraction();
+      this.cancelTextComposer();
+      this.editorTool = 'select';
+      this.app.dataset.editorTool = this.editorTool;
+      this.app.classList.remove('is-editing');
+      this.renderEditorPanel();
+    }
     if (persist) {
       this.persistUiState();
       if (open) {
@@ -2699,17 +4149,31 @@ class PdfReaderApp {
   }
 
   private setSidebarTab(tab: SidebarTab, persist = true): void {
+    if (tab !== 'edit' && this.editorTool !== 'select') {
+      this.cancelEditInteraction();
+      this.cancelTextComposer();
+      this.editorTool = 'select';
+      this.app.dataset.editorTool = this.editorTool;
+      this.app.classList.remove('is-editing');
+    }
     this.sidebarTab = tab;
     const bookmarkSelected = tab === 'bookmarks';
+    const outlineSelected = tab === 'outline';
+    const editSelected = tab === 'edit';
     this.dom.bookmarkTab.setAttribute('aria-selected', String(bookmarkSelected));
-    this.dom.outlineTab.setAttribute('aria-selected', String(!bookmarkSelected));
+    this.dom.outlineTab.setAttribute('aria-selected', String(outlineSelected));
+    this.dom.editTab.setAttribute('aria-selected', String(editSelected));
     this.dom.bookmarkTab.tabIndex = bookmarkSelected ? 0 : -1;
-    this.dom.outlineTab.tabIndex = bookmarkSelected ? -1 : 0;
+    this.dom.outlineTab.tabIndex = outlineSelected ? 0 : -1;
+    this.dom.editTab.tabIndex = editSelected ? 0 : -1;
     this.dom.bookmarksPanel.hidden = !bookmarkSelected;
-    this.dom.outlinePanel.hidden = bookmarkSelected;
+    this.dom.outlinePanel.hidden = !outlineSelected;
+    this.dom.editPanel.hidden = !editSelected;
     this.app.dataset.sidebarTab = tab;
-    if (!bookmarkSelected) {
+    if (outlineSelected) {
       this.renderOutline();
+    } else if (editSelected) {
+      this.renderEditorPanel();
     }
     if (persist) {
       this.persistUiState();

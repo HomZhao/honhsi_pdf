@@ -1603,6 +1603,462 @@ test('defaults to the current system language when no preference is saved', asyn
 });
 
 // ---------------------------------------------------------------------------
+// PDF editing (highlight, ink, multilingual text)
+// ---------------------------------------------------------------------------
+
+test('PDF editing: editor panel and its controls are localized in all five languages', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+  await page.click('#tab-edit');
+  await page.waitForSelector('#edit-panel:not([hidden])');
+  assert.equal(await page.getAttribute('#tab-edit', 'aria-selected'), 'true');
+  assert.equal(await page.getAttribute('#app', 'data-sidebar-tab'), 'edit');
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-editor-control="tool-highlight"]');
+    return button instanceof HTMLButtonElement && !button.disabled;
+  });
+
+  const expectations = [
+    {
+      lang: 'zh-CN',
+      tab: '编辑',
+      tools: ['浏览', '高亮', '画笔', '文本', '改文字'],
+      save: '保存',
+      empty: '还没有编辑',
+    },
+    {
+      lang: 'zh-TW',
+      tab: '編輯',
+      tools: ['瀏覽', '螢光標記', '畫筆', '文字', '改文字'],
+      save: '儲存',
+      empty: '還沒有編輯',
+    },
+    {
+      lang: 'en',
+      tab: 'Edit',
+      tools: ['Browse', 'Highlight', 'Draw', 'Text', 'Edit text'],
+      save: 'Save',
+      empty: 'No edits yet',
+    },
+    {
+      lang: 'ko',
+      tab: '편집',
+      tools: ['둘러보기', '형광펜', '그리기', '텍스트', '글자 편집'],
+      save: '저장',
+      empty: '아직 편집이 없습니다',
+    },
+    {
+      lang: 'ja',
+      tab: '編集',
+      tools: ['閲覧', 'ハイライト', 'ペン', 'テキスト', '文字編集'],
+      save: '保存',
+      empty: 'まだ編集はありません',
+    },
+  ];
+
+  for (const expected of expectations) {
+    if (expected.lang !== 'zh-CN') {
+      await page.click('#language-btn');
+      await page.click(`.language-option[data-language-id="${expected.lang}"]`);
+      await page.waitForFunction(
+        (language) => document.querySelector('#app')?.dataset.language === language,
+        expected.lang,
+      );
+    }
+    assert.equal((await page.locator('#tab-edit').innerText()).trim(), expected.tab, expected.lang);
+    assert.deepEqual(
+      await page.locator('.editor-tool .editor-tool-label').allTextContents(),
+      expected.tools,
+      expected.lang,
+    );
+    assert.equal(
+      (await page.locator('.editor-save .editor-action-label').innerText()).trim(),
+      expected.save,
+      expected.lang,
+    );
+    assert.equal((await page.locator('.editor-empty-title').innerText()).trim(), expected.empty, expected.lang);
+    assert.ok((await page.locator('.editor-intro').innerText()).trim().length > 0, expected.lang);
+    assert.ok((await page.locator('.editor-hint').innerText()).trim().length > 0, expected.lang);
+  }
+
+  // The active tool options, composer and toast strings follow the same language.
+  await page.click('#language-btn');
+  await page.click('.language-option[data-language-id="en"]');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'en');
+  await page.click('[data-editor-control="tool-text"]');
+  assert.equal((await page.locator('.editor-option-label').first().innerText()).trim(), 'Color');
+  assert.equal((await page.locator('.editor-option-label').nth(1).innerText()).trim(), 'Font size');
+  const box = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  await page.mouse.click(box.x + 150, box.y + 360);
+  await page.waitForSelector('.text-composer');
+  assert.equal(await page.locator('.text-composer-input').getAttribute('placeholder'), 'Type text to add to the PDF…');
+  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), 'Add text');
+  assert.equal((await page.locator('.text-composer-cancel').innerText()).trim(), 'Cancel');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('PDF editing: highlight and ink drafts support undo, redo, delete, clear and zoom', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-editor-control="tool-highlight"]');
+    return button instanceof HTMLButtonElement && !button.disabled;
+  });
+
+  const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  const start = { x: pageBox.x + 90, y: pageBox.y + 120 };
+  const end = { x: pageBox.x + 290, y: pageBox.y + 220 };
+  await page.click('[data-editor-control="tool-highlight"]');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'highlight');
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  const highlight = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(highlight.type, 'highlight');
+  assert.equal(highlight.page, 1);
+  assert.equal(highlight.color, 'yellow');
+  assert.ok(highlight.width > 100 && highlight.height > 50, JSON.stringify(highlight));
+  assert.ok(highlight.x > 0 && highlight.y > 0 && highlight.x + highlight.width <= 612, JSON.stringify(highlight));
+  const highlightBox = await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').boundingBox();
+  assert.ok(Math.abs(highlightBox.x - start.x) <= 2, JSON.stringify({ highlightBox, start }));
+  assert.ok(Math.abs(highlightBox.y - start.y) <= 2, JSON.stringify({ highlightBox, start }));
+  assert.ok(Math.abs(highlightBox.width - (end.x - start.x)) <= 2, JSON.stringify({ highlightBox, start, end }));
+  assert.ok(Math.abs(highlightBox.height - (end.y - start.y)) <= 2, JSON.stringify({ highlightBox, start, end }));
+  assert.equal(await page.locator('.editor-edit').count(), 1);
+  assert.equal((await page.locator('#edit-count').innerText()).trim(), '1');
+  assert.equal(await page.locator('#edit-count').isVisible(), true);
+
+  // Ink with a non-default color and thickness.
+  await page.click('[data-editor-control="tool-ink"]');
+  await page.click('[data-editor-action="color"][data-editor-palette="ink"][data-editor-value="blue"]');
+  await page.click('[data-editor-control="ink-width-6"]');
+  const points = [
+    [pageBox.x + 90, pageBox.y + 300],
+    [pageBox.x + 140, pageBox.y + 340],
+    [pageBox.x + 190, pageBox.y + 300],
+    [pageBox.x + 240, pageBox.y + 350],
+  ];
+  await page.mouse.move(points[0][0], points[0][1]);
+  await page.mouse.down();
+  for (const point of points.slice(1)) {
+    await page.mouse.move(point[0], point[1], { steps: 5 });
+  }
+  await page.mouse.up();
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  const ink = await page.evaluate(() => window.__host.edits[1]);
+  assert.equal(ink.type, 'ink');
+  assert.equal(ink.page, 1);
+  assert.equal(ink.color, 'blue');
+  assert.equal(ink.width, 6);
+  assert.ok(ink.points.length > 4, JSON.stringify(ink));
+  const inkPath = await page.locator('.pdf-page[data-page="1"] .editLayer .edit-ink-layer path').evaluate((node) => ({
+    stroke: node.getAttribute('stroke'),
+    d: node.getAttribute('d'),
+    width: Number(node.getAttribute('stroke-width')),
+  }));
+  assert.equal(inkPath.stroke, '#1971c2');
+  assert.ok(inkPath.d.startsWith('M '), inkPath.d);
+  assert.ok(inkPath.width > 0, JSON.stringify(inkPath));
+  assert.equal(await page.locator('.editor-edit').count(), 2);
+
+  await page.click('[data-editor-control="undo"]');
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-ink-layer').count(), 0);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').count(), 1);
+  await page.click('[data-editor-control="redo"]');
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-ink-layer path').count(), 1);
+
+  await page.locator('.editor-edit-delete').last().click();
+  await page.waitForFunction(() => window.__host.edits.length === 1 && window.__host.edits[0].type === 'highlight');
+  await page.click('.toast-action');
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  assert.equal(await page.locator('.editor-edit').count(), 2);
+
+  await page.click('[data-editor-control="clear"]');
+  await page.waitForFunction(() => window.__host.edits.length === 0);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer').count(), 0);
+  assert.equal((await page.locator('#edit-count').innerText()).trim(), '0');
+  assert.equal(await page.locator('#edit-count').isVisible(), false);
+  await page.click('[data-editor-control="undo"]');
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').count(), 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-ink-layer path').count(), 1);
+
+  // Overlays stay aligned with the page when zooming.
+  const zoomBefore = await page.evaluate(() => {
+    const pageEl = document.querySelector('.pdf-page[data-page="1"]');
+    return pageEl.getBoundingClientRect().width;
+  });
+  await page.click('#zoom-menu-btn');
+  await page.locator('.zoom-chip[data-zoom-percent="200"]').click();
+  await page.waitForFunction(() => document.querySelector('#zoom-label')?.textContent === '200%');
+  await waitForReady(page, 1);
+  const zoomed = await page.evaluate(() => {
+    const pageEl = document.querySelector('.pdf-page[data-page="1"]');
+    const highlight = pageEl.querySelector('.editLayer .edit-highlight');
+    return {
+      pageWidth: pageEl.getBoundingClientRect().width,
+      highlightWidth: highlight?.getBoundingClientRect().width ?? 0,
+      highlights: pageEl.querySelectorAll('.editLayer .edit-highlight').length,
+      inkPaths: pageEl.querySelectorAll('.editLayer .edit-ink-layer path').length,
+    };
+  });
+  assert.ok(zoomed.pageWidth > zoomBefore * 1.2, JSON.stringify({ zoomBefore, zoomed }));
+  assert.ok(
+    Math.abs(zoomed.highlightWidth / zoomed.pageWidth - highlight.width / 612) < 0.002,
+    JSON.stringify({ zoomed, highlight }),
+  );
+  assert.equal(zoomed.highlights, 1);
+  assert.equal(zoomed.inkPaths, 1);
+
+  // Leaving the editor tab returns the page to normal reading/click mode.
+  await page.click('#tab-outline');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'select');
+  await page.click('#tab-edit');
+  assert.equal(await page.locator('.editor-tool[aria-pressed="true"]').getAttribute('data-editor-tool'), 'select');
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('PDF editing: multilingual text drafts, keyboard shortcuts and font previews work', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-editor-control="tool-text"]');
+    return button instanceof HTMLButtonElement && !button.disabled;
+  });
+  await page.click('[data-editor-control="tool-text"]');
+  await page.click('[data-editor-control="font-size-20"]');
+  await page.click('[data-editor-action="color"][data-editor-palette="text"][data-editor-value="blue"]');
+  const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  await page.mouse.click(pageBox.x + 130, pageBox.y + 360);
+  await page.waitForSelector('.text-composer');
+  assert.equal(
+    await page.evaluate(() => document.activeElement?.classList.contains('text-composer-input')),
+    true,
+  );
+  const sample = 'Hello 世界\n日本語のテスト\n한국어 편집\n繁體中文';
+  await page.locator('.text-composer-input').fill(sample);
+  await page.click('.text-composer-add');
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  const edit = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(edit.type, 'text');
+  assert.equal(edit.page, 1);
+  assert.equal(edit.text, sample);
+  assert.equal(edit.fontSize, 20);
+  assert.equal(edit.color, 'blue');
+  assert.ok(edit.width > 40 && edit.width <= 280, JSON.stringify(edit));
+  assert.equal(await page.locator('.text-composer').count(), 0);
+  const overlay = page.locator('.pdf-page[data-page="1"] .editLayer .edit-text');
+  assert.equal(await overlay.count(), 1);
+  assert.equal(await overlay.textContent(), sample);
+  const overlayStyle = await overlay.evaluate((node) => {
+    const style = getComputedStyle(node);
+    return { color: style.color, fontSize: Number.parseFloat(style.fontSize) };
+  });
+  assert.equal(overlayStyle.color, 'rgb(25, 113, 194)');
+  assert.ok(overlayStyle.fontSize > 20, JSON.stringify(overlayStyle));
+
+  // The bundled SC/KR fonts are available to the preview so CJK, kana and Hangul render.
+  const fontStatus = await page.evaluate(async () => {
+    await document.fonts.load('20px "Honhsi Noto Sans SC"', '世界日本語繁體');
+    await document.fonts.load('20px "Honhsi Noto Sans KR"', '한국어 편집');
+    await document.fonts.ready;
+    return {
+      sc: document.fonts.check('20px "Honhsi Noto Sans SC"', '世界日本語繁體'),
+      kr: document.fonts.check('20px "Honhsi Noto Sans KR"', '한국어 편집'),
+      faces: [...document.fonts].filter((face) => face.family.includes('Honhsi')).map((face) => face.status),
+    };
+  });
+  assert.equal(fontStatus.sc, true, JSON.stringify(fontStatus));
+  assert.equal(fontStatus.kr, true, JSON.stringify(fontStatus));
+  assert.ok(fontStatus.faces.length >= 2, JSON.stringify(fontStatus));
+
+  // Ctrl+Enter commits the composer; Escape discards it.
+  await page.mouse.click(pageBox.x + 130, pageBox.y + 480);
+  await page.waitForSelector('.text-composer');
+  await page.locator('.text-composer-input').fill('Second note');
+  await page.locator('.text-composer-input').press('Control+Enter');
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  assert.equal(await page.evaluate(() => window.__host.edits[1].text), 'Second note');
+  await page.mouse.click(pageBox.x + 130, pageBox.y + 600);
+  await page.waitForSelector('.text-composer');
+  await page.locator('.text-composer-input').fill('Discard me');
+  await page.locator('.text-composer-input').press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.text-composer'));
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 2);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-text').count(), 2);
+
+  // Toolbar delete removes a text edit from the list and the page.
+  await page.locator('.editor-edit-delete').last().click();
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-text').count(), 1);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('PDF editing: saving sends drafts to the host, clears them and reloads the document', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-editor-control="tool-highlight"]');
+    return button instanceof HTMLButtonElement && !button.disabled;
+  });
+  await page.click('[data-editor-control="tool-highlight"]');
+  const firstBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  await page.mouse.move(firstBox.x + 90, firstBox.y + 120);
+  await page.mouse.down();
+  await page.mouse.move(firstBox.x + 250, firstBox.y + 190, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  const firstEdit = await page.evaluate(() => window.__host.edits[0]);
+
+  await page.click('[data-editor-control="save"]');
+  await page.waitForFunction(() => window.__host.saveRequests === 1);
+  await page.waitForFunction(() => window.__host.savedEdits.length === 1);
+  assert.equal(await page.evaluate(() => window.__host.savedEdits[0].type), 'highlight');
+  assert.equal(await page.evaluate(() => window.__host.savedEdits[0].width), firstEdit.width);
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.editCount === '0');
+  await waitForReady(page, 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer').count(), 0);
+  assert.equal(await page.locator('.editor-edit').count(), 0);
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'select');
+  await page.waitForFunction(() => document.querySelector('.toast-message')?.textContent?.includes('PDF 编辑已保存'));
+
+  // Ctrl+S uses the same save path for a new ink draft.
+  await page.click('[data-editor-control="tool-ink"]');
+  const secondBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  await page.mouse.move(secondBox.x + 100, secondBox.y + 300);
+  await page.mouse.down();
+  await page.mouse.move(secondBox.x + 200, secondBox.y + 350, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  await page.keyboard.press('Control+s');
+  await page.waitForFunction(() => window.__host.saveRequests === 2);
+  await page.waitForFunction(() => window.__host.savedEdits[0]?.type === 'ink');
+  await page.waitForFunction(() => document.querySelector('#app')?.dataset.editCount === '0');
+  await waitForReady(page, 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer').count(), 0);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('PDF editing: original text can be replaced, cleared, undone and previewed live', async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-editor-control="tool-replace"]');
+    return button instanceof HTMLButtonElement && !button.disabled;
+  });
+  await page.click('[data-editor-control="tool-replace"]');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'replace');
+  await page.click('[data-editor-action="color"][data-editor-palette="replace"][data-editor-value="blue"]');
+  // Only the color row is relevant for replacing existing text; font size comes from the original.
+  assert.equal(await page.locator('.editor-option-row').count(), 1);
+  assert.equal(await page.locator('[data-editor-control^="font-size-"]').count(), 0);
+
+  const spanFor = (text) =>
+    page.locator('.pdf-page[data-page="1"] .textLayer span[data-text-index]', { hasText: text }).first();
+  const heading = spanFor('Honhsi PDF link fixture');
+  assert.equal((await heading.innerText()).trim(), 'Honhsi PDF link fixture');
+  const headingBox = await heading.boundingBox();
+  await heading.click();
+  await page.waitForSelector('.text-composer-replace');
+  assert.equal(await page.locator('.text-composer-input').inputValue(), 'Honhsi PDF link fixture');
+  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), '替换文字');
+  await page.locator('.text-composer-input').fill('Honhsi 新版标题');
+  await page.click('.text-composer-add');
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  const replacement = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(replacement.type, 'replace-text');
+  assert.equal(replacement.page, 1);
+  assert.equal(replacement.text, 'Honhsi 新版标题');
+  assert.equal(replacement.color, 'blue');
+  assert.ok(Math.abs(replacement.fontSize - 24) < 0.05, JSON.stringify(replacement));
+  assert.ok(Math.abs(replacement.x - 72) < 0.1 && Math.abs(replacement.baselineY - 730) < 0.1, JSON.stringify(replacement));
+  assert.ok(replacement.width >= replacement.rectWidth - 3 && replacement.width > 200, JSON.stringify(replacement));
+  assert.equal(await page.locator('.text-composer').count(), 0);
+  const cover = page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-cover');
+  const replacementOverlay = page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-text');
+  assert.equal(await cover.count(), 1);
+  assert.equal(await replacementOverlay.count(), 1);
+  assert.equal(await replacementOverlay.innerText(), 'Honhsi 新版标题');
+  const coverBox = await cover.boundingBox();
+  const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  const pageScale = pageBox.width / 612;
+  assert.ok(Math.abs(coverBox.x - (pageBox.x + replacement.rectX * pageScale)) <= 1, JSON.stringify({ coverBox, replacement }));
+  assert.ok(Math.abs(coverBox.y - (pageBox.y + (792 - replacement.rectY - replacement.rectHeight) * pageScale)) <= 1, JSON.stringify({ coverBox, replacement }));
+  assert.ok(Math.abs(coverBox.width - replacement.rectWidth * pageScale) <= 1, JSON.stringify({ coverBox, replacement }));
+  assert.ok(Math.abs(coverBox.height - replacement.rectHeight * pageScale) <= 1, JSON.stringify({ coverBox, replacement }));
+  assert.ok(coverBox.x < headingBox.x && coverBox.y < headingBox.y, JSON.stringify({ coverBox, headingBox }));
+  assert.ok(coverBox.x + coverBox.width > headingBox.x + 4, JSON.stringify({ coverBox, headingBox }));
+  assert.ok((await page.locator('.editor-edit').last().innerText()).includes('改文字'));
+
+  await page.click('[data-editor-control="undo"]');
+  await page.waitForFunction(() => window.__host.edits.length === 0);
+  assert.equal(await page.locator('.editLayer').count(), 0);
+  await page.click('[data-editor-control="redo"]');
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  assert.equal(await page.locator('.edit-replace-text').innerText(), 'Honhsi 新版标题');
+
+  // Original link text sits under a link hotspot: the replace tool must reach the text span.
+  const linkText = spanFor('Open project website');
+  await linkText.click();
+  await page.waitForSelector('.text-composer-replace');
+  assert.equal(await page.locator('.text-composer-input').inputValue(), 'Open project website');
+  await page.locator('.text-composer-input').fill('Open the new website');
+  await page.locator('.text-composer-input').press('Control+Enter');
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  const second = await page.evaluate(() => window.__host.edits[1]);
+  assert.equal(second.type, 'replace-text');
+  assert.equal(second.text, 'Open the new website');
+  assert.equal(second.color, 'blue');
+  assert.ok(Math.abs(second.fontSize - 15) < 0.05, JSON.stringify(second));
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-cover').count(), 2);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-text').count(), 2);
+
+  // Escape discards a pending replacement without changing the draft list.
+  const email = spanFor('Email the reader team');
+  await email.click();
+  await page.waitForSelector('.text-composer-replace');
+  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), '替换文字');
+  await page.locator('.text-composer-input').fill('This change is cancelled');
+  await page.locator('.text-composer-input').press('Escape');
+  await page.waitForFunction(() => !document.querySelector('.text-composer'));
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 2);
+
+  // Clearing the composer text deletes the original text instead of inserting anything.
+  const lastLine = spanFor('Go to last page');
+  await lastLine.click();
+  await page.waitForSelector('.text-composer-replace');
+  await page.locator('.text-composer-input').fill('');
+  await page.locator('.text-composer-input').press('Control+Enter');
+  await page.waitForFunction(() => window.__host.edits.length === 3);
+  const deletion = await page.evaluate(() => window.__host.edits[2]);
+  assert.equal(deletion.type, 'replace-text');
+  assert.equal(deletion.text, '');
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-cover').count(), 3);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-text').count(), 2);
+  assert.ok((await page.locator('.editor-edit').last().innerText()).includes('清空文字'));
+
+  await page.mouse.click(pageBox.x + 520, pageBox.y + 600);
+  await page.waitForFunction(() =>
+    document.querySelector('.toast-message')?.textContent?.includes('请点击页面上已有的文字进行修改。'),
+  );
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 3);
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 

@@ -22,11 +22,19 @@ import {
 } from '../shared/i18n';
 import { normalizeExternalLink } from '../shared/links';
 import { sanitizeGeneratedOutline } from '../shared/outline';
+import { sanitizePdfEdits, type PdfEdit } from '../shared/edits';
 import { ReaderStateStore } from './stateStore';
 import { buildWebviewHtml } from './webviewHtml';
+import { PdfEditError, applyPdfEdits, type PdfEditFonts } from './pdfEditor';
 
 export interface PdfCustomDocument extends vscode.CustomDocument {
   readonly uri: vscode.Uri;
+  /** Baseline PDF for pending edits: disk bytes, or the result of the last save. */
+  baseBytes: Uint8Array | null;
+  /** Draft edits made since the last save. */
+  edits: PdfEdit[];
+  /** Sends host messages to the active webview, if any. */
+  post?: (message: HostToWebviewMessage) => void;
 }
 
 const LANGUAGE_STATE_KEY = 'honhsiPdf.languagePreference';
@@ -53,14 +61,25 @@ function parseView(value: unknown): ReaderView | null {
  * VS Code custom editor provider. The extension host owns persistence and configuration;
  * the webview only renders and sends intent messages.
  */
-export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<PdfCustomDocument> {
+export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomDocument> {
   static readonly viewType = 'honhsiPdf.reader';
+
+  private readonly changeEmitter = new vscode.EventEmitter<
+    vscode.CustomDocumentContentChangeEvent<PdfCustomDocument>
+  >();
+  readonly onDidChangeCustomDocument = this.changeEmitter.event;
+
+  private fontsPromise: Promise<PdfEditFonts> | null = null;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly store: ReaderStateStore,
     private readonly log: (message: string) => void,
   ) {}
+
+  dispose(): void {
+    this.changeEmitter.dispose();
+  }
 
   /** Language explicitly present in settings.json (workspace/folder overrides first). */
   private explicitConfiguredLanguage(): LanguageSettingId | null {
@@ -178,17 +197,37 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
     return this.readSettings().language;
   }
 
-  openCustomDocument(
+  async openCustomDocument(
     uri: vscode.Uri,
-    _openContext: vscode.CustomDocumentOpenContext,
+    openContext: vscode.CustomDocumentOpenContext,
     _token: vscode.CancellationToken,
-  ): PdfCustomDocument {
-    return {
+  ): Promise<PdfCustomDocument> {
+    let edits: PdfEdit[] = [];
+    if (openContext.backupId) {
+      try {
+        const backupBytes = await vscode.workspace.fs.readFile(vscode.Uri.parse(openContext.backupId));
+        const parsed: unknown = JSON.parse(new TextDecoder().decode(backupBytes));
+        if (isRecord(parsed)) {
+          const restored = sanitizePdfEdits(parsed.edits);
+          if (restored) {
+            edits = restored;
+          } else {
+            this.log('Ignored malformed edits in a hot-exit backup');
+          }
+        }
+      } catch (error) {
+        this.log(`Could not restore PDF edits from backup: ${String(error)}`);
+      }
+    }
+    const document: PdfCustomDocument = {
       uri,
+      baseBytes: null,
+      edits,
       dispose() {
-        // No native resources are held by the document itself.
+        // Pending edits are held by the document object itself.
       },
     };
+    return document;
   }
 
   resolveCustomEditor(
@@ -231,6 +270,7 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         );
       }
     };
+    document.post = post;
 
     const assetUri = (name: string): string =>
       webview.asWebviewUri(vscode.Uri.joinPath(distUri, name)).toString();
@@ -243,6 +283,8 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
       standardFontDataUrl: `${assetUri('standard_fonts')}/`,
       wasmUrl: `${assetUri('wasm')}/`,
       iccUrl: `${assetUri('iccs')}/`,
+      editFontScUri: assetUri('fonts/NotoSansSC-Regular.woff2'),
+      editFontKrUri: assetUri('fonts/NotoSansKR-Regular.woff2'),
     };
 
     const postBookmarks = (): void => {
@@ -259,12 +301,13 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
         resources,
         bookmarks: this.store.getBookmarks(docKey),
         generatedOutline: this.store.getGeneratedOutline(docKey),
+        edits: document.edits,
         view,
         settings,
       });
     };
 
-    type HostActionKey = 'saveTheme' | 'saveLanguage' | 'openLink' | 'handleRequest';
+    type HostActionKey = 'saveTheme' | 'saveLanguage' | 'openLink' | 'handleRequest' | 'saveEdits';
     const reportFailure = async (action: HostActionKey, error: unknown): Promise<void> => {
       this.log(`${action} failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
       const host = getMessages(settings.language).host;
@@ -514,6 +557,31 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
           }
           break;
         }
+        case 'updateEdits': {
+          if (!ready) {
+            return;
+          }
+          const edits = sanitizePdfEdits(raw.edits);
+          if (!edits) {
+            this.log('Ignored a malformed PDF edit list');
+            return;
+          }
+          document.edits = edits;
+          this.changeEmitter.fire({ document });
+          break;
+        }
+        case 'requestSave': {
+          if (!ready) {
+            return;
+          }
+          try {
+            await vscode.commands.executeCommand('workbench.action.files.save');
+          } catch (error) {
+            // saveCustomDocument already notifies the user; keep the webview usable.
+            this.log(`Save command failed: ${String(error)}`);
+          }
+          break;
+        }
         case 'openFile': {
           await vscode.commands.executeCommand('honhsiPdf.openFile');
           break;
@@ -557,6 +625,9 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
 
     const disposeSubscription = webviewPanel.onDidDispose(() => {
       disposed = true;
+      if (document.post === post) {
+        document.post = undefined;
+      }
       if (hostFullscreen) {
         hostFullscreen = false;
         void Promise.resolve(vscode.commands.executeCommand('workbench.action.toggleZenMode'))
@@ -573,5 +644,130 @@ export class PdfEditorProvider implements vscode.CustomReadonlyEditorProvider<Pd
     });
 
     this.log(`Editor resolved for ${docKey}`);
+  }
+
+  /** Loads the bundled Noto Sans SC/KR subsets once per provider instance. */
+  private loadEditFonts(): Promise<PdfEditFonts> {
+    if (!this.fontsPromise) {
+      this.fontsPromise = (async () => {
+        const fontsDir = vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'fonts');
+        const [sc, kr] = await Promise.all([
+          vscode.workspace.fs.readFile(vscode.Uri.joinPath(fontsDir, 'NotoSansSC-Regular.ttf')),
+          vscode.workspace.fs.readFile(vscode.Uri.joinPath(fontsDir, 'NotoSansKR-Regular.ttf')),
+        ]);
+        return { sc, kr };
+      })().catch((error: unknown) => {
+        this.fontsPromise = null;
+        throw error;
+      });
+    }
+    return this.fontsPromise;
+  }
+
+  /**
+   * Builds the bytes to write. Draft edits are always painted on top of the last clean
+   * baseline, so undoing a previously saved edit rebuilds the document without it.
+   */
+  private async buildEditedOutput(
+    document: PdfCustomDocument,
+    forSaveAs: boolean,
+  ): Promise<Uint8Array | null> {
+    if (document.edits.length === 0) {
+      if (document.baseBytes) {
+        return document.baseBytes;
+      }
+      return forSaveAs ? vscode.workspace.fs.readFile(document.uri) : null;
+    }
+    const base = document.baseBytes ?? (await vscode.workspace.fs.readFile(document.uri));
+    return applyPdfEdits(base, document.edits, await this.loadEditFonts());
+  }
+
+  private reportEditFailure(error: unknown): void {
+    this.log(
+      `Saving PDF edits failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`,
+    );
+    const host = getMessages(this.getCurrentLanguage()).host;
+    let message = host.editSaveFailed;
+    if (error instanceof PdfEditError) {
+      if (error.code === 'encrypted') {
+        message = host.editEncrypted;
+      } else if (error.code === 'invalid') {
+        message = host.editInvalid;
+      }
+    }
+    void vscode.window.showErrorMessage(message);
+  }
+
+  async saveCustomDocument(document: PdfCustomDocument, token: vscode.CancellationToken): Promise<void> {
+    try {
+      const output = await this.buildEditedOutput(document, false);
+      if (output === null) {
+        return;
+      }
+      if (token.isCancellationRequested) {
+        throw new vscode.CancellationError();
+      }
+      await vscode.workspace.fs.writeFile(document.uri, output);
+      document.baseBytes = output;
+      document.edits = [];
+      document.post?.({ type: 'editsSaved' });
+      vscode.window.setStatusBarMessage(getMessages(this.getCurrentLanguage()).host.editSaved, 3000);
+      this.log(`Saved PDF edits: ${document.uri.toString()}`);
+    } catch (error) {
+      if (error instanceof vscode.CancellationError) {
+        throw error;
+      }
+      this.reportEditFailure(error);
+      throw error;
+    }
+  }
+
+  async saveCustomDocumentAs(
+    document: PdfCustomDocument,
+    destination: vscode.Uri,
+    token: vscode.CancellationToken,
+  ): Promise<void> {
+    try {
+      const output = await this.buildEditedOutput(document, true);
+      if (output === null) {
+        return;
+      }
+      if (token.isCancellationRequested) {
+        throw new vscode.CancellationError();
+      }
+      await vscode.workspace.fs.writeFile(destination, output);
+      this.log(`Saved edited PDF to ${destination.toString()}`);
+    } catch (error) {
+      if (error instanceof vscode.CancellationError) {
+        throw error;
+      }
+      this.reportEditFailure(error);
+      throw error;
+    }
+  }
+
+  async revertCustomDocument(document: PdfCustomDocument, _token: vscode.CancellationToken): Promise<void> {
+    document.baseBytes = null;
+    document.edits = [];
+    document.post?.({ type: 'editsChanged', edits: [], reload: true });
+    this.log(`Reverted PDF edits: ${document.uri.toString()}`);
+  }
+
+  async backupCustomDocument(
+    document: PdfCustomDocument,
+    context: vscode.CustomDocumentBackupContext,
+    _token: vscode.CancellationToken,
+  ): Promise<vscode.CustomDocumentBackup> {
+    const payload = new TextEncoder().encode(JSON.stringify({ version: 1, edits: document.edits }));
+    await vscode.workspace.fs.writeFile(context.destination, payload);
+    const id = context.destination.toString();
+    return {
+      id,
+      delete: () => {
+        void vscode.workspace.fs.delete(vscode.Uri.parse(id)).then(undefined, (error: unknown) =>
+          this.log(`Could not delete PDF edit backup: ${String(error)}`),
+        );
+      },
+    };
   }
 }

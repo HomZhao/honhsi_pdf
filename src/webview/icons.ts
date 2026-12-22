@@ -45,6 +45,20 @@ const ICONS = {
     '<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/><path d="M5 3v4M3 5h4M6 17v4M4 19h4"/>',
   globe:
     '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  pointer:
+    '<path d="m5 3 14 7-6.2 1.8L10.6 18 5 3Z"/><path d="m13 13 5 6"/>',
+  highlighter:
+    '<path d="m14.5 4 5.5 5.5L10 19.5H5.5V15L14.5 4Z"/><path d="m11.5 7 5.5 5.5M3.5 21h17"/>',
+  type:
+    '<path d="M5 5h14M12 5v14M8.5 19h7"/>',
+  undo:
+    '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>',
+  redo:
+    '<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5 5.5 5.5 0 0 0 9.5 20H13"/>',
+  save:
+    '<path d="M5 3h11l3 3v15H5V3Z"/><path d="M8 3v6h8V3M8 21v-7h8v7"/>',
+  replaceText:
+    '<path d="M4 6h12M4 11h8M4 16h9"/><path d="m15 15 3.5 3.5L15 22"/><path d="M18.5 18.5H21v5"/>',
 } as const;
 
 export type IconName = keyof typeof ICONS;

@@ -142,6 +142,9 @@
     messages: [],
     opened: 0,
     links: [],
+    edits: [],
+    savedEdits: [],
+    saveRequests: 0,
     respondDelay: 10,
     settings: {
       theme: saved.theme || params.get('theme') || 'auto',
@@ -197,6 +200,8 @@
     standardFontDataUrl: '/dist/standard_fonts/',
     wasmUrl: '/dist/wasm/',
     iccUrl: '/dist/iccs/',
+    editFontScUri: '/dist/fonts/NotoSansSC-Regular.woff2',
+    editFontKrUri: '/dist/fonts/NotoSansKR-Regular.woff2',
   };
 
   let bookmarkSequence = host.bookmarks.length;
@@ -318,6 +323,15 @@
         break;
       case 'openLink':
         host.links.push(message.url);
+        break;
+      case 'updateEdits':
+        host.edits = Array.isArray(message.edits) ? JSON.parse(JSON.stringify(message.edits)) : [];
+        break;
+      case 'requestSave':
+        host.saveRequests += 1;
+        host.savedEdits = JSON.parse(JSON.stringify(host.edits));
+        host.edits = [];
+        reply({ type: 'editsSaved' }, 12);
         break;
       default:
         break;

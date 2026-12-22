@@ -26,6 +26,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // a document is opened directly (without a workspace) or from another workspace.
   const store = new ReaderStateStore(context.globalState);
   const provider = new PdfEditorProvider(context, store, log);
+  context.subscriptions.push(provider);
   provider.syncLanguageSetting();
   context.subscriptions.push(
     vscode.window.registerCustomEditorProvider(PdfEditorProvider.viewType, provider, {

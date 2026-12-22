@@ -2167,6 +2167,480 @@ body.vscode-light .app {
   }
 }
 
+/* ---------- PDF editing: sidebar controls ---------- */
+
+.editor-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.editor-intro {
+  margin: 0;
+  color: var(--muted-fg);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.editor-tools {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.editor-tool {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 54px;
+  padding: 4px 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.editor-tool:hover:not(:disabled) {
+  background: var(--hover-bg);
+  color: var(--chrome-fg);
+}
+
+.editor-tool.is-active {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--chrome-fg);
+  box-shadow: inset 0 0 0 1px var(--brand-border);
+}
+
+.editor-tool:disabled,
+.editor-action:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.editor-tool-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-hint {
+  min-height: 38px;
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--chrome-fg) 6%, transparent);
+  color: var(--muted-fg);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.editor-options {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.editor-option-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.editor-option-label {
+  flex: none;
+  width: 54px;
+  color: var(--muted-fg);
+  font-size: 11px;
+}
+
+.editor-swatches,
+.editor-size-options {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.editor-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  background: var(--editor-swatch);
+  color: #ffffff;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
+}
+
+.editor-swatch .icon {
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.8));
+}
+
+.editor-swatch[aria-pressed="true"] {
+  border-color: var(--chrome-fg);
+  box-shadow: 0 0 0 1px var(--chrome-bg);
+}
+
+.editor-size-option {
+  min-width: 32px;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.editor-size-option:hover {
+  background: var(--hover-bg);
+  color: var(--chrome-fg);
+}
+
+.editor-size-option.is-active {
+  border-color: var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--chrome-fg);
+}
+
+.editor-tool:focus-visible,
+.editor-action:focus-visible,
+.editor-swatch:focus-visible,
+.editor-size-option:focus-visible,
+.editor-edit-open:focus-visible,
+.editor-edit-delete:focus-visible {
+  outline: 1px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.editor-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.editor-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--chrome-fg);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.editor-action:hover:not(:disabled) {
+  background: var(--hover-bg);
+}
+
+.editor-action.editor-save {
+  border-color: transparent;
+  background: var(--button-bg);
+  color: var(--button-fg);
+}
+
+.editor-action.editor-save:hover:not(:disabled) {
+  background: var(--button-hover);
+}
+
+.editor-save-hint {
+  margin: -4px 0 0;
+  color: var(--muted-fg);
+  font-size: 10.5px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.editor-list-title {
+  margin-top: 4px;
+  color: var(--muted-fg);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.editor-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 18px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  color: var(--muted-fg);
+  text-align: center;
+}
+
+.editor-empty-art {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 8px;
+  border-radius: 50%;
+  background: var(--hover-bg);
+  color: var(--muted-fg);
+}
+
+.editor-empty-title {
+  margin: 0 0 4px;
+  color: var(--chrome-fg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.editor-empty-text {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.editor-edit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+
+.editor-edit:hover {
+  background: var(--hover-bg);
+}
+
+.editor-edit-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 4px 0 7px;
+  border: 0;
+  background: transparent;
+  color: var(--chrome-fg);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.editor-edit-kind {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted-fg);
+}
+
+.editor-edit-kind .icon {
+  color: var(--editor-swatch);
+}
+
+.editor-edit-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted-fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-edit-page {
+  flex: none;
+  margin-left: auto;
+  color: var(--muted-fg);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.editor-edit-delete {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-fg);
+  cursor: pointer;
+}
+
+.editor-edit-delete:hover {
+  color: var(--error-fg);
+}
+
+/* ---------- PDF editing: page overlays and text composer ---------- */
+
+.editLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.edit-highlight {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.edit-text {
+  position: absolute;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.55);
+  font-family: "Honhsi Noto Sans SC", "Honhsi Noto Sans KR", "Microsoft YaHei", sans-serif;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.edit-ink-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.edit-replace-cover {
+  position: absolute;
+  border-radius: 1px;
+  background: var(--paper, #ffffff);
+  pointer-events: none;
+}
+
+.edit-preview {
+  z-index: 6;
+}
+
+.text-composer {
+  position: absolute;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid var(--focus);
+  border-radius: 8px;
+  background: var(--widget-bg);
+  color: var(--chrome-fg);
+  box-shadow: 0 10px 28px -10px rgba(0, 0, 0, 0.55);
+  pointer-events: auto;
+  user-select: text;
+}
+
+.text-composer-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 62px;
+  margin: 0;
+  padding: 4px 6px;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: #ffffff;
+  font-family: "Honhsi Noto Sans SC", "Honhsi Noto Sans KR", "Microsoft YaHei", sans-serif;
+  line-height: 1.5;
+}
+
+.text-composer-input::placeholder {
+  color: #7a7a7a;
+}
+
+.text-composer-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.text-composer-hint {
+  color: var(--muted-fg);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.text-composer-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.app[data-editor-tool="highlight"] .pdf-page,
+.app[data-editor-tool="ink"] .pdf-page {
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.app[data-editor-tool="replace"] .pdf-page {
+  cursor: text;
+  touch-action: none;
+}
+
+.app[data-editor-tool="replace"] .pdf-page > .textLayer span {
+  cursor: text;
+}
+
+.app[data-editor-tool="text"] .pdf-page {
+  cursor: text;
+  touch-action: none;
+}
+
+.app[data-editor-tool="highlight"] .pdf-page > .textLayer,
+.app[data-editor-tool="ink"] .pdf-page > .textLayer,
+.app[data-editor-tool="text"] .pdf-page > .textLayer {
+  pointer-events: none;
+  user-select: none;
+}
+
+.app[data-editor-tool="highlight"] .pdf-page .pdf-link,
+.app[data-editor-tool="ink"] .pdf-page .pdf-link,
+.app[data-editor-tool="text"] .pdf-page .pdf-link,
+.app[data-editor-tool="replace"] .pdf-page .pdf-link {
+  pointer-events: none;
+}
+
 /* ---------- Responsive layout ---------- */
 
 @media (hover: none) {

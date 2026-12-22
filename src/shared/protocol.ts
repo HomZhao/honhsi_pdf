@@ -2,6 +2,7 @@
  * Types shared by the extension host and the webview.
  * Keep this file free of Node.js and DOM globals.
  */
+import type { PdfEdit } from './edits';
 
 export const THEME_IDS = ['auto', 'paper', 'sepia', 'warm', 'sage', 'mist', 'midnight'] as const;
 export type ThemeId = (typeof THEME_IDS)[number];
@@ -84,6 +85,9 @@ export interface DocumentResources {
   standardFontDataUrl: string;
   wasmUrl: string;
   iccUrl: string;
+  /** Bundled Unicode fonts used to preview and embed edited text. */
+  editFontScUri?: string;
+  editFontKrUri?: string;
 }
 
 export function isThemeId(value: unknown): value is ThemeId {
@@ -113,12 +117,16 @@ export type HostToWebviewMessage =
       resources: DocumentResources;
       bookmarks: Bookmark[];
       generatedOutline?: GeneratedOutline | null;
+      /** Pending draft edits restored from a hot-exit backup. */
+      edits?: PdfEdit[];
       view: ReaderView;
       settings: ReaderSettings;
     }
   | { type: 'bookmarksChanged'; bookmarks: Bookmark[] }
   | { type: 'themeChanged'; theme: ThemeId }
   | { type: 'languageChanged'; language: LanguageId; languageMode?: LanguageSettingId }
+  | { type: 'editsChanged'; edits: PdfEdit[]; reload?: boolean }
+  | { type: 'editsSaved' }
   | { type: 'hostThemeChanged' };
 
 /** Messages sent from the webview to the extension host. */
@@ -134,4 +142,6 @@ export type WebviewToHostMessage =
   | { type: 'saveGeneratedOutline'; outline: GeneratedOutline | null }
   | { type: 'setWindowFullscreen'; active: boolean }
   | { type: 'openLink'; url: string }
+  | { type: 'updateEdits'; edits: PdfEdit[] }
+  | { type: 'requestSave' }
   | { type: 'openFile' };

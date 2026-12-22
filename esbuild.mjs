@@ -53,6 +53,7 @@ async function copyPdfJsAssets() {
     cp(path.join(pdfjsRoot, 'standard_fonts'), path.join(dist, 'standard_fonts'), { recursive: true }),
     cp(path.join(pdfjsRoot, 'wasm'), path.join(dist, 'wasm'), { recursive: true }),
     cp(path.join(pdfjsRoot, 'iccs'), path.join(dist, 'iccs'), { recursive: true }),
+    cp(path.join(root, 'src/assets/fonts'), path.join(dist, 'fonts'), { recursive: true }),
   ]);
 }
 
