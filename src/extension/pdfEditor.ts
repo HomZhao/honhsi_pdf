@@ -4,36 +4,42 @@
  */
 import {
   LineCapStyle,
-  PDFArray,
   PDFDocument,
-  PDFName,
-  PDFRawStream,
-  decodePDFRawStream,
   rgb,
   type PDFFont,
   type PDFPage,
-  type PDFStream,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
+import PDFFontInternal from 'pdf-lib/cjs/api/PDFFont';
+import CustomFontSubsetEmbedder from 'pdf-lib/cjs/core/embedders/CustomFontSubsetEmbedder';
 import {
+  DEFAULT_TEXT_FONT_FAMILY,
   EDIT_TEXT_BASELINE_RATIO,
   EDIT_TEXT_LINE_HEIGHT,
   HIGHLIGHT_OPACITY,
+  COMMENT_ICON_SIZE,
   editColorRgb,
+  type CommentEdit,
   type EditColor,
   type HighlightEdit,
   type InkEdit,
   type PdfEdit,
-  type ReplaceTextEdit,
   type TextEdit,
 } from '../shared/edits';
-import { removeTextAtRect, type PdfRect } from './pdfTextRemoval';
 
 export interface PdfEditFonts {
   /** Noto Sans SC subset (Latin, CJK ideographs, kana). */
   sc: Uint8Array;
   /** Noto Sans KR subset (Latin and Hangul). */
   kr: Uint8Array;
+  /** Optional system font files selected by individual text edits. */
+  systemFonts?: Record<string, PdfSystemFontSource>;
+}
+
+export interface PdfSystemFontSource {
+  bytes: Uint8Array;
+  /** Face index inside a .ttc collection. */
+  faceIndex?: number;
 }
 
 export type PdfEditErrorCode = 'encrypted' | 'invalid' | 'font-load-failed';
@@ -55,6 +61,7 @@ interface TextFontContext {
   krFont: PDFFont | null;
   scKit: { hasGlyphForCodePoint(codePoint: number): boolean };
   krKit: { hasGlyphForCodePoint(codePoint: number): boolean };
+  systemFonts: Map<string, { font: PDFFont; kit: { hasGlyphForCodePoint(codePoint: number): boolean } }>;
 }
 
 interface CharCell {
@@ -75,8 +82,15 @@ function isEncryptedError(error: unknown): boolean {
   return /encrypt/i.test(`${String(name ?? '')} ${message}`);
 }
 
-function charCells(paragraph: string, fontSize: number, context: TextFontContext): CharCell[] {
+function charCells(
+  paragraph: string,
+  fontSize: number,
+  context: TextFontContext,
+  fontFamily: string,
+): CharCell[] {
   const cells: CharCell[] = [];
+  const primary =
+    fontFamily !== DEFAULT_TEXT_FONT_FAMILY ? context.systemFonts.get(fontFamily) ?? null : null;
   for (const rawChar of Array.from(paragraph)) {
     const original = rawChar === '\t' ? '    ' : rawChar;
     for (const char of Array.from(original)) {
@@ -86,7 +100,9 @@ function charCells(paragraph: string, fontSize: number, context: TextFontContext
       }
       let chosenFont: PDFFont | null = null;
       let mapped = char;
-      if (context.scKit.hasGlyphForCodePoint(codePoint)) {
+      if (primary && primary.kit.hasGlyphForCodePoint(codePoint)) {
+        chosenFont = primary.font;
+      } else if (context.scKit.hasGlyphForCodePoint(codePoint)) {
         chosenFont = context.scFont;
       } else if (context.krFont && context.krKit.hasGlyphForCodePoint(codePoint)) {
         chosenFont = context.krFont;
@@ -187,37 +203,61 @@ interface TextBlock {
   baselineY: number;
   width: number;
   fontSize: number;
+  fontFamily: string;
   color: EditColor;
   text: string;
+}
+
+function wrapTextLines(
+  text: string,
+  width: number,
+  fontSize: number,
+  context: TextFontContext,
+  fontFamily: string,
+): CharCell[][] {
+  const lines: CharCell[][] = [];
+  for (const paragraph of text.split('\n')) {
+    const cells = charCells(paragraph, fontSize, context, fontFamily);
+    if (cells.length === 0) {
+      lines.push([]);
+    } else {
+      lines.push(...wrapCells(cells, width));
+    }
+  }
+  return lines;
+}
+
+function drawLineCells(
+  page: PDFPage,
+  lineCells: readonly CharCell[],
+  x: number,
+  baselineY: number,
+  fontSize: number,
+  color: ReturnType<typeof rgb>,
+): void {
+  if (lineCells.length === 0) {
+    return;
+  }
+  let cursorX = x;
+  for (const run of toRuns(lineCells)) {
+    page.drawText(run.text, {
+      x: cursorX,
+      y: baselineY,
+      size: fontSize,
+      font: run.font,
+      color,
+    });
+    cursorX += run.font.widthOfTextAtSize(run.text, fontSize);
+  }
 }
 
 function drawTextBlock(page: PDFPage, block: TextBlock, context: TextFontContext): void {
   const color = pdfColor(block.color);
   const lineStep = block.fontSize * EDIT_TEXT_LINE_HEIGHT;
-  const firstBaseline = block.baselineY;
-  let lineIndex = 0;
-  for (const paragraph of block.text.split('\n')) {
-    const cells = charCells(paragraph, block.fontSize, context);
-    const wrapped = cells.length > 0 ? wrapCells(cells, block.width) : [[]];
-    for (const lineCells of wrapped) {
-      const baselineY = firstBaseline - lineIndex * lineStep;
-      lineIndex += 1;
-      if (lineCells.length === 0) {
-        continue;
-      }
-      let cursorX = block.x;
-      for (const run of toRuns(lineCells)) {
-        page.drawText(run.text, {
-          x: cursorX,
-          y: baselineY,
-          size: block.fontSize,
-          font: run.font,
-          color,
-        });
-        cursorX += run.font.widthOfTextAtSize(run.text, block.fontSize);
-      }
-    }
-  }
+  const lines = wrapTextLines(block.text, block.width, block.fontSize, context, block.fontFamily);
+  lines.forEach((lineCells, lineIndex) => {
+    drawLineCells(page, lineCells, block.x, block.baselineY - lineIndex * lineStep, block.fontSize, color);
+  });
 }
 
 function pdfColor(color: EditColor): ReturnType<typeof rgb> {
@@ -226,14 +266,72 @@ function pdfColor(color: EditColor): ReturnType<typeof rgb> {
 }
 
 function drawHighlight(page: PDFPage, edit: HighlightEdit): void {
+  const color = pdfColor(edit.color);
+  for (const rect of edit.rects) {
+    page.drawRectangle({
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      color,
+      opacity: HIGHLIGHT_OPACITY,
+      borderWidth: 0,
+    });
+  }
+}
+
+function drawComment(page: PDFPage, edit: CommentEdit): void {
+  const size = COMMENT_ICON_SIZE;
+  const x = edit.x;
+  const y = edit.y - size;
+  const background = pdfColor(edit.color);
+  const ink = edit.color === 'blue' ? rgb(1, 1, 1) : rgb(0.12, 0.14, 0.16);
   page.drawRectangle({
-    x: edit.x,
-    y: edit.y,
-    width: edit.width,
-    height: edit.height,
-    color: pdfColor(edit.color),
-    opacity: HIGHLIGHT_OPACITY,
-    borderWidth: 0,
+    x,
+    y,
+    width: size,
+    height: size,
+    color: background,
+    opacity: 1,
+    borderColor: rgb(1, 1, 1),
+    borderWidth: 1.5,
+  });
+  // Speech bubble outline with a small tail and two text lines.
+  const bubbleX = x + size * 0.2;
+  const bubbleY = y + size * 0.29;
+  const bubbleWidth = size * 0.6;
+  const bubbleHeight = size * 0.38;
+  page.drawRectangle({
+    x: bubbleX,
+    y: bubbleY,
+    width: bubbleWidth,
+    height: bubbleHeight,
+    borderColor: ink,
+    borderWidth: 1.15,
+  });
+  page.drawLine({
+    start: { x: bubbleX + bubbleWidth * 0.22, y: bubbleY },
+    end: { x: bubbleX + bubbleWidth * 0.12, y: bubbleY - bubbleHeight * 0.42 },
+    thickness: 1.15,
+    color: ink,
+  });
+  page.drawLine({
+    start: { x: bubbleX + bubbleWidth * 0.12, y: bubbleY - bubbleHeight * 0.42 },
+    end: { x: bubbleX + bubbleWidth * 0.52, y: bubbleY },
+    thickness: 1.15,
+    color: ink,
+  });
+  page.drawLine({
+    start: { x: bubbleX + bubbleWidth * 0.18, y: bubbleY + bubbleHeight * 0.62 },
+    end: { x: bubbleX + bubbleWidth * 0.82, y: bubbleY + bubbleHeight * 0.62 },
+    thickness: 1,
+    color: ink,
+  });
+  page.drawLine({
+    start: { x: bubbleX + bubbleWidth * 0.18, y: bubbleY + bubbleHeight * 0.32 },
+    end: { x: bubbleX + bubbleWidth * 0.64, y: bubbleY + bubbleHeight * 0.32 },
+    thickness: 1,
+    color: ink,
   });
 }
 
@@ -269,63 +367,44 @@ function drawInk(page: PDFPage, edit: InkEdit): void {
   }
 }
 
-function decodeStreamBytes(stream: unknown): Uint8Array | null {
-  if (stream instanceof PDFRawStream) {
-    return decodePDFRawStream(stream).decode();
-  }
-  const decodable = stream as PDFStream & { getUnencodedContents?: () => Uint8Array };
-  if (decodable && typeof decodable.getUnencodedContents === 'function') {
-    return decodable.getUnencodedContents();
-  }
-  return null;
-}
-
-function pageContentBytes(page: PDFPage): Uint8Array | null {
-  const contents = page.node.Contents();
-  if (!contents) {
+async function embedSystemFont(
+  pdf: PDFDocument,
+  source: PdfSystemFontSource,
+): Promise<{ font: PDFFont; kit: { hasGlyphForCodePoint(codePoint: number): boolean } } | null> {
+  try {
+    const parsed = fontkit.create(source.bytes) as unknown as {
+      hasGlyphForCodePoint?: (codePoint: number) => boolean;
+      fonts?: unknown[];
+    };
+    if (typeof parsed.hasGlyphForCodePoint === 'function') {
+      const font = await pdf.embedFont(source.bytes, { subset: true });
+      return { font, kit: parsed as { hasGlyphForCodePoint(codePoint: number): boolean } };
+    }
+    if (Array.isArray(parsed.fonts) && parsed.fonts.length > 0) {
+      const index = Math.min(Math.max(0, source.faceIndex ?? 0), parsed.fonts.length - 1);
+      const face = parsed.fonts[index] as
+        | { hasGlyphForCodePoint?: (codePoint: number) => boolean }
+        | undefined;
+      if (!face || typeof face.hasGlyphForCodePoint !== 'function') {
+        return null;
+      }
+      // pdf-lib's public embedFont only accepts bytes. For a face inside a .ttc
+      // collection, build its subset embedder from the extracted fontkit face.
+      const Embedder = CustomFontSubsetEmbedder as unknown as new (
+        font: unknown,
+        fontData: Uint8Array,
+      ) => unknown;
+      const embedder = new Embedder(face, source.bytes);
+      const ref = pdf.context.nextRef();
+      const font = PDFFontInternal.of(ref, pdf, embedder as never);
+      (pdf as unknown as { fonts: PDFFont[] }).fonts.push(font);
+      return { font, kit: face as { hasGlyphForCodePoint(codePoint: number): boolean } };
+    }
+    return null;
+  } catch {
+    // A missing or incompatible system font falls back to the bundled Noto fonts.
     return null;
   }
-  if (contents instanceof PDFArray) {
-    const parts: Uint8Array[] = [];
-    for (let index = 0; index < contents.size(); index += 1) {
-      const bytes = decodeStreamBytes(contents.lookup(index));
-      if (bytes) {
-        parts.push(bytes);
-      }
-    }
-    if (parts.length === 0) {
-      return null;
-    }
-    const total = parts.reduce((sum, part) => sum + part.length + 1, 0);
-    const joined = new Uint8Array(total);
-    let offset = 0;
-    for (const part of parts) {
-      joined.set(part, offset);
-      offset += part.length;
-      joined[offset] = 0x0a;
-      offset += 1;
-    }
-    return joined;
-  }
-  return decodeStreamBytes(contents);
-}
-
-/**
- * Removes the text-showing operators at a rectangle from the page-level content stream.
- * Returns the number of removed operators (0 means the text could not be located there).
- */
-function removeOriginalText(pdf: PDFDocument, page: PDFPage, rect: PdfRect): number {
-  const bytes = pageContentBytes(page);
-  if (!bytes) {
-    return 0;
-  }
-  const result = removeTextAtRect(bytes, rect);
-  if (result.removed === 0) {
-    return 0;
-  }
-  const streamRef = pdf.context.register(pdf.context.flateStream(result.bytes));
-  page.node.set(PDFName.of('Contents'), streamRef);
-  return result.removed;
 }
 
 /**
@@ -357,8 +436,7 @@ export async function applyPdfEdits(
   }
   const pages = pdf.getPages();
   const textEdits = edits.filter(
-    (edit): edit is TextEdit | ReplaceTextEdit =>
-      (edit.type === 'text' || edit.type === 'replace-text') && edit.page <= pages.length,
+    (edit): edit is TextEdit => edit.type === 'text' && edit.page <= pages.length,
   );
   let context: TextFontContext | null = null;
   if (textEdits.length > 0) {
@@ -400,28 +478,21 @@ export async function applyPdfEdits(
     } catch (error) {
       throw new PdfEditError('font-load-failed', error instanceof Error ? error.message : String(error));
     }
-    context = { scFont, krFont, scKit, krKit };
-  }
-
-  // Remove original text operators before any pdf-lib drawing appends its own content stream.
-  const removedReplacements = new Set<string>();
-  for (const edit of edits) {
-    if (edit.type !== 'replace-text' || edit.page < 1 || edit.page > pages.length) {
-      continue;
-    }
-    const page = pages[edit.page - 1]!;
-    try {
-      const removed = removeOriginalText(pdf, page, {
-        x: edit.rectX - 1.5,
-        y: edit.rectY - 1.5,
-        width: edit.rectWidth + 3,
-        height: edit.rectHeight + 3,
-      });
-      if (removed > 0) {
-        removedReplacements.add(edit.id);
+    context = { scFont, krFont, scKit, krKit, systemFonts: new Map() };
+    const families = new Set(
+      textEdits
+        .map((edit) => edit.fontFamily)
+        .filter((family) => family !== DEFAULT_TEXT_FONT_FAMILY),
+    );
+    for (const family of families) {
+      const source = fonts.systemFonts?.[family];
+      if (!source) {
+        continue;
       }
-    } catch {
-      // Keep the draft: the white background patch fallback below still hides the original.
+      const embedded = await embedSystemFont(pdf, source);
+      if (embedded) {
+        context.systemFonts.set(family, embedded);
+      }
     }
   }
 
@@ -446,6 +517,7 @@ export async function applyPdfEdits(
               baselineY: edit.y - edit.fontSize * EDIT_TEXT_BASELINE_RATIO,
               width: edit.width,
               fontSize: edit.fontSize,
+              fontFamily: edit.fontFamily,
               color: edit.color,
               text: edit.text,
             },
@@ -453,34 +525,8 @@ export async function applyPdfEdits(
           );
         }
         break;
-      case 'replace-text':
-        if (!removedReplacements.has(edit.id)) {
-          // Complex content (for example text inside Form XObjects) was not removed from the
-          // content stream; cover the original glyph box so the replacement is still readable.
-          page.drawRectangle({
-            x: edit.rectX - 1.5,
-            y: edit.rectY - 1.5,
-            width: edit.rectWidth + 3,
-            height: edit.rectHeight + 3,
-            color: rgb(1, 1, 1),
-            opacity: 1,
-            borderWidth: 0,
-          });
-        }
-        if (context && edit.text.trim().length > 0) {
-          drawTextBlock(
-            page,
-            {
-              x: edit.x,
-              baselineY: edit.baselineY,
-              width: edit.width,
-              fontSize: edit.fontSize,
-              color: edit.color,
-              text: edit.text,
-            },
-            context,
-          );
-        }
+      case 'comment':
+        drawComment(page, edit);
         break;
       default:
         break;

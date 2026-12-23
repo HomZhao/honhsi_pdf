@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import { PDFDocument, rgb } from 'pdf-lib';
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PdfEditError, applyPdfEdits, type PdfEditFonts } from '../../src/extension/pdfEditor';
-import type { HighlightEdit, InkEdit, PdfEdit, ReplaceTextEdit, TextEdit } from '../../src/shared/edits';
+import { loadSystemFont } from '../../src/extension/systemFonts';
+import type { CommentEdit, HighlightEdit, InkEdit, PdfEdit, TextEdit } from '../../src/shared/edits';
 
 const font = (name: string): Uint8Array =>
   new Uint8Array(readFileSync(new URL(`../../src/assets/fonts/${name}`, import.meta.url)));
@@ -40,42 +41,6 @@ async function operatorNames(bytes: Uint8Array, pageNumber = 1): Promise<string[
   return list.fnArray.map((fn) => Object.keys(ops).find((name) => ops[name] === fn) ?? String(fn));
 }
 
-async function textItems(bytes: Uint8Array, pageNumber = 1) {
-  const doc = await pdfjs.getDocument({ data: bytes.slice() }).promise;
-  const page = await doc.getPage(pageNumber);
-  const content = await page.getTextContent();
-  return content.items
-    .filter((item) => 'str' in item && item.str.trim().length > 0)
-    .map((item) => {
-      const text = item as { str: string; transform: number[]; width: number; height: number };
-      return text;
-    });
-}
-
-function replacementFor(
-  item: { str: string; transform: number[]; width: number; height: number },
-  text: string,
-  overrides: Partial<ReplaceTextEdit> = {},
-): ReplaceTextEdit {
-  const fontSize = Math.abs(item.transform[3]!) || item.height;
-  return {
-    id: 'replace-1',
-    type: 'replace-text',
-    page: 1,
-    x: item.transform[4]!,
-    baselineY: item.transform[5]!,
-    width: Math.max(item.width, 260),
-    fontSize,
-    color: 'black',
-    text,
-    rectX: item.transform[4]! - 1.5,
-    rectY: item.transform[5]! - fontSize * 0.35,
-    rectWidth: item.width + 3,
-    rectHeight: fontSize * 1.45,
-    ...overrides,
-  };
-}
-
 describe('applyPdfEdits', () => {
   it('paints highlights, ink and multilingual text into the page content', async () => {
     const base = await makeBasePdf();
@@ -83,10 +48,10 @@ describe('applyPdfEdits', () => {
       id: 'highlight-1',
       type: 'highlight',
       page: 1,
-      x: 40,
-      y: 480,
-      width: 180,
-      height: 24,
+      rects: [
+        { x: 40, y: 480, width: 180, height: 24 },
+        { x: 40, y: 510, width: 120, height: 24 },
+      ],
       color: 'yellow',
     };
     const ink: InkEdit = {
@@ -110,6 +75,7 @@ describe('applyPdfEdits', () => {
       y: 360,
       width: 300,
       fontSize: 18,
+      fontFamily: 'builtin',
       color: 'black',
       text: 'Hello 世界\n日本語のテスト\n한국어 편집\n繁體中文 😀',
     };
@@ -121,6 +87,7 @@ describe('applyPdfEdits', () => {
       y: 500,
       width: 250,
       fontSize: 16,
+      fontFamily: 'builtin',
       color: 'blue',
       text: '둘째 쪽의 한글 메모',
     };
@@ -159,6 +126,7 @@ describe('applyPdfEdits', () => {
       y: 520,
       width: 90,
       fontSize: 16,
+      fontFamily: 'builtin',
       color: 'black',
       text: 'A long English sentence that needs wrapping 以及一段需要自动换行的中文文字。',
     };
@@ -187,10 +155,7 @@ describe('applyPdfEdits', () => {
       id: 'missing',
       type: 'highlight',
       page: 99,
-      x: 0,
-      y: 0,
-      width: 20,
-      height: 20,
+      rects: [{ x: 0, y: 0, width: 20, height: 20 }],
       color: 'pink',
     };
     const output = await applyPdfEdits(base, [dot, missingPage], fonts);
@@ -208,10 +173,7 @@ describe('applyPdfEdits', () => {
       id: 'h',
       type: 'highlight',
       page: 1,
-      x: 70,
-      y: 640,
-      width: 120,
-      height: 18,
+      rects: [{ x: 70, y: 640, width: 120, height: 18 }],
       color: 'green',
     };
     const output = await applyPdfEdits(links, [edit], fonts);
@@ -232,10 +194,7 @@ describe('applyPdfEdits', () => {
       id: 'h',
       type: 'highlight',
       page: 1,
-      x: 20,
-      y: 20,
-      width: 100,
-      height: 20,
+      rects: [{ x: 20, y: 20, width: 100, height: 20 }],
       color: 'yellow',
     };
     await expect(applyPdfEdits(encrypted, [edit], fonts)).rejects.toMatchObject({
@@ -249,10 +208,7 @@ describe('applyPdfEdits', () => {
       id: 'h',
       type: 'highlight',
       page: 1,
-      x: 20,
-      y: 20,
-      width: 100,
-      height: 20,
+      rects: [{ x: 20, y: 20, width: 100, height: 20 }],
       color: 'yellow',
     };
     const error = await applyPdfEdits(new Uint8Array(Buffer.from('not a pdf')), [edit], fonts).catch(
@@ -269,79 +225,82 @@ describe('applyPdfEdits', () => {
     expect(output).toEqual(base);
   });
 
-  it('replaces original page-level text and writes a multilingual replacement', async () => {
-    const base = new Uint8Array(readFileSync(new URL('../fixtures/links.pdf', import.meta.url)));
-    const items = await textItems(base, 1);
-    const heading = items.find((item) => item.str === 'Honhsi PDF link fixture')!;
-    expect(heading).toBeTruthy();
-    const edit = replacementFor(heading, 'Honhsi 编辑后的标题\nEdited title 한글', {
-      color: 'blue',
-      width: 300,
-    });
-    const output = await applyPdfEdits(base, [edit], fonts);
+  it('draws a colored comment marker without flattening its private note text', async () => {
+    const base = await makeBasePdf(1);
+    const comment: CommentEdit = {
+      id: 'comment-1',
+      type: 'comment',
+      page: 1,
+      x: 40,
+      y: 540,
+      width: 170,
+      fontSize: 12,
+      color: 'yellow',
+      text: 'Please review this section.\n请检查这一节。\nこの節を確認してください。\n이 섹션을 검토하세요.',
+    };
+    const output = await applyPdfEdits(base, [comment], fonts);
+    expect(output).not.toEqual(base);
     const extracted = await extractText(output, 1);
-    expect(extracted).toContain('Honhsi 编辑后的标题');
-    expect(extracted).toContain('Edited title 한글');
-    expect(extracted).not.toContain('link fixture');
-    // Other original lines and other pages survive the content stream rewrite.
-    expect(extracted).toContain('Open project website');
-    expect(extracted).toContain('Broken destination link');
-    expect(await extractText(output, 2)).toContain('Back to page 1');
+    expect(extracted).toBe('');
+    const ops = await operatorNames(output, 1);
+    expect(ops).toContain('constructPath');
+    expect(ops).not.toContain('showText');
+    const reloaded = await PDFDocument.load(output);
+    expect(reloaded.getPageCount()).toBe(1);
   });
 
-  it('supports clearing the replacement to delete original text', async () => {
-    const base = new Uint8Array(readFileSync(new URL('../fixtures/links.pdf', import.meta.url)));
-    const items = await textItems(base, 1);
-    const line = items.find((item) => item.str === 'Page 1')!;
-    const edit = replacementFor(line, '', { id: 'delete-text', fontSize: 11 });
-    const output = await applyPdfEdits(base, [edit], fonts);
-    const extracted = await extractText(output, 1);
-    expect(extracted).not.toContain('Page 1');
-    expect(extracted).toContain('Broken destination link');
-  });
-
-  it('falls back to a white patch when original text cannot be located in the page stream', async () => {
-    const base = new Uint8Array(readFileSync(new URL('../fixtures/links.pdf', import.meta.url)));
-    const items = await textItems(base, 1);
-    const line = items.find((item) => item.str === 'Go to last page')!;
-    // A deliberately displaced rectangle does not contain any text operator origin.
-    const edit = replacementFor(line, 'Replacement at another place', {
-      id: 'fallback',
-      rectX: 500,
-      rectY: 50,
-      rectWidth: 10,
-      rectHeight: 10,
-    });
-    const output = await applyPdfEdits(base, [edit], fonts);
-    const extracted = await extractText(output, 1);
-    expect(extracted).toContain('Replacement at another place');
-    // The fallback keeps the original operator and covers it visually.
-    expect(extracted).toContain('Go to last page');
-  });
-
-  it('tracks transformation matrices on text inside Chromium-printed pages', async () => {
-    const base = new Uint8Array(
-      readFileSync(new URL('../../samples/阅读示例.pdf', import.meta.url)),
-    );
-    const items = await textItems(base, 1);
-    const item = items.find(
-      (candidate) =>
-        candidate.str.trim().length >= 2 &&
-        Math.abs(candidate.transform[1]!) < 0.01 &&
-        Math.abs(candidate.transform[2]!) < 0.01 &&
-        candidate.transform[0]! > 0 &&
-        candidate.height > 5 &&
-        candidate.width > 10,
-    );
-    if (!item) {
+  it('embeds selected system fonts with Noto fallback for unsupported glyphs', async () => {
+    const arial = await loadSystemFont('Arial');
+    const yahei = await loadSystemFont('Microsoft YaHei');
+    if (!arial) {
       return;
     }
-    const edit = replacementFor(item, 'Edited heading');
-    const output = await applyPdfEdits(base, [edit], fonts);
-    const extracted = await extractText(output, 1);
-    expect(extracted).toContain('Edited heading');
-    if (!/^\s+$/.test(item.str)) {
-      expect(extracted).not.toContain(item.str);
+    const base = await makeBasePdf(1);
+    const systemFonts: NonNullable<PdfEditFonts['systemFonts']> = { Arial: arial };
+    if (yahei) {
+      systemFonts['Microsoft YaHei'] = yahei;
     }
+    const edits: TextEdit[] = [
+      {
+        id: 'system-1',
+        type: 'text',
+        page: 1,
+        x: 30,
+        y: 540,
+        width: 350,
+        fontSize: 20,
+        fontFamily: 'Arial',
+        color: 'black',
+        text: 'Arial system font 中文 한글',
+      },
+    ];
+    if (yahei) {
+      edits.push({
+        id: 'system-2',
+        type: 'text',
+        page: 1,
+        x: 30,
+        y: 470,
+        width: 350,
+        fontSize: 20,
+        fontFamily: 'Microsoft YaHei',
+        color: 'blue',
+        text: '微软雅黑 Microsoft YaHei',
+      });
+    }
+    const output = await applyPdfEdits(base, edits, { ...fonts, systemFonts });
+    const extracted = await extractText(output, 1);
+    expect(extracted).toContain('Arial system font');
+    expect(extracted).toContain('中文');
+    expect(extracted.replace(/\s+/g, '')).toContain('한글');
+    if (yahei) {
+      expect(extracted).toContain('Microsoft YaHei');
+    }
+    const fallbackOutput = await applyPdfEdits(
+      base,
+      edits.map((edit) => ({ ...edit, fontFamily: 'builtin' })),
+      fonts,
+    );
+    expect(Buffer.from(output).equals(Buffer.from(fallbackOutput))).toBe(false);
   });
 });

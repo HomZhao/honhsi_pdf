@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { createHash } from 'node:crypto';
 import {
   DEFAULT_VIEW,
   isDefaultZoomMode,
@@ -22,22 +23,31 @@ import {
 } from '../shared/i18n';
 import { normalizeExternalLink } from '../shared/links';
 import { sanitizeGeneratedOutline } from '../shared/outline';
-import { sanitizePdfEdits, type PdfEdit } from '../shared/edits';
+import {
+  DEFAULT_TEXT_FONT_FAMILY,
+  sanitizePdfEdits,
+  type PdfEdit,
+  type TextEdit,
+} from '../shared/edits';
 import { ReaderStateStore } from './stateStore';
 import { buildWebviewHtml } from './webviewHtml';
 import { PdfEditError, applyPdfEdits, type PdfEditFonts } from './pdfEditor';
+import { listSystemFonts, loadSystemFont } from './systemFonts';
 
 export interface PdfCustomDocument extends vscode.CustomDocument {
   readonly uri: vscode.Uri;
-  /** Baseline PDF for pending edits: disk bytes, or the result of the last save. */
+  /** Original PDF bytes before any flattened edits; used to rebuild after deletes. */
   baseBytes: Uint8Array | null;
-  /** Draft edits made since the last save. */
+  /** All edit records, including records that have already been saved. */
   edits: PdfEdit[];
+  /** Stored copy of the original PDF while saved edit records exist. */
+  baselineUri: vscode.Uri | null;
   /** Sends host messages to the active webview, if any. */
   post?: (message: HostToWebviewMessage) => void;
 }
 
 const LANGUAGE_STATE_KEY = 'honhsiPdf.languagePreference';
+const EDIT_RECORD_KEY_PREFIX = 'honhsiPdf.editRecords:';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -79,6 +89,42 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
 
   dispose(): void {
     this.changeEmitter.dispose();
+  }
+
+  private editStorageHash(docKey: string): string {
+    return createHash('sha256').update(docKey).digest('hex');
+  }
+
+  private editRecordKey(docKey: string): string {
+    return `${EDIT_RECORD_KEY_PREFIX}${this.editStorageHash(docKey)}`;
+  }
+
+  private editBaselineUri(docKey: string): vscode.Uri {
+    return vscode.Uri.joinPath(
+      this.context.globalStorageUri,
+      'edit-baselines',
+      `${this.editStorageHash(docKey)}.pdf`,
+    );
+  }
+
+  private readRecordedEdits(docKey: string): PdfEdit[] | null {
+    const raw = this.context.globalState.get<unknown>(this.editRecordKey(docKey));
+    if (!isRecord(raw)) {
+      return null;
+    }
+    const edits = sanitizePdfEdits(raw.edits);
+    return edits && edits.length > 0 ? edits : null;
+  }
+
+  private async clearRecordedEdits(docKey: string, baselineUri: vscode.Uri | null): Promise<void> {
+    await this.context.globalState.update(this.editRecordKey(docKey), undefined);
+    if (baselineUri) {
+      try {
+        await vscode.workspace.fs.delete(baselineUri);
+      } catch (error) {
+        this.log(`Could not delete stored edit baseline: ${String(error)}`);
+      }
+    }
   }
 
   /** Language explicitly present in settings.json (workspace/folder overrides first). */
@@ -202,7 +248,8 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
     openContext: vscode.CustomDocumentOpenContext,
     _token: vscode.CancellationToken,
   ): Promise<PdfCustomDocument> {
-    let edits: PdfEdit[] = [];
+    const docKey = uri.toString();
+    let backupEdits: PdfEdit[] | null = null;
     if (openContext.backupId) {
       try {
         const backupBytes = await vscode.workspace.fs.readFile(vscode.Uri.parse(openContext.backupId));
@@ -210,7 +257,7 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
         if (isRecord(parsed)) {
           const restored = sanitizePdfEdits(parsed.edits);
           if (restored) {
-            edits = restored;
+            backupEdits = restored;
           } else {
             this.log('Ignored malformed edits in a hot-exit backup');
           }
@@ -219,10 +266,26 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
         this.log(`Could not restore PDF edits from backup: ${String(error)}`);
       }
     }
+    let storedEdits = this.readRecordedEdits(docKey);
+    let baseBytes: Uint8Array | null = null;
+    let baselineUri: vscode.Uri | null = null;
+    if (storedEdits) {
+      const candidate = this.editBaselineUri(docKey);
+      try {
+        baseBytes = await vscode.workspace.fs.readFile(candidate);
+        baselineUri = candidate;
+      } catch (error) {
+        this.log(`Stored edit baseline is unavailable; ignoring saved edit records: ${String(error)}`);
+        storedEdits = null;
+        await this.context.globalState.update(this.editRecordKey(docKey), undefined);
+      }
+    }
+    const edits = backupEdits ?? storedEdits ?? [];
     const document: PdfCustomDocument = {
       uri,
-      baseBytes: null,
+      baseBytes,
       edits,
+      baselineUri,
       dispose() {
         // Pending edits are held by the document object itself.
       },
@@ -238,9 +301,12 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
     const webview = webviewPanel.webview;
     const distUri = vscode.Uri.joinPath(this.context.extensionUri, 'dist');
     const documentFolder = vscode.Uri.joinPath(document.uri, '..');
+    const baselineRoot = document.baselineUri
+      ? vscode.Uri.joinPath(this.context.globalStorageUri, 'edit-baselines')
+      : null;
     webview.options = {
       enableScripts: true,
-      localResourceRoots: [distUri, documentFolder],
+      localResourceRoots: baselineRoot ? [distUri, documentFolder, baselineRoot] : [distUri, documentFolder],
     };
     webview.html = buildWebviewHtml(webview, this.context.extensionUri);
 
@@ -277,7 +343,7 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
     const resources: DocumentResources = {
       name: vscode.workspace.asRelativePath(document.uri, false).split(/[\\/]/).pop() || 'document.pdf',
       uri: document.uri.toString(),
-      pdfUri: webview.asWebviewUri(document.uri).toString(),
+      pdfUri: webview.asWebviewUri(document.baselineUri ?? document.uri).toString(),
       workerUri: assetUri('pdf.worker.min.mjs'),
       cMapUrl: `${assetUri('cmaps')}/`,
       standardFontDataUrl: `${assetUri('standard_fonts')}/`,
@@ -291,17 +357,20 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
       post({ type: 'bookmarksChanged', bookmarks: this.store.getBookmarks(docKey) });
     };
 
-    const sendInit = (): void => {
+    const systemFontsPromise = listSystemFonts().catch(() => []);
+    const sendInit = async (): Promise<void> => {
       const saved = this.store.getView(docKey);
       const view: ReaderView = saved
         ? { ...saved, page: settings.restoreLastPage ? saved.page : 1 }
         : { ...DEFAULT_VIEW, zoomMode: settings.defaultZoom, page: 1 };
+      const systemFonts = await systemFontsPromise;
       post({
         type: 'init',
         resources,
         bookmarks: this.store.getBookmarks(docKey),
         generatedOutline: this.store.getGeneratedOutline(docKey),
         edits: document.edits,
+        systemFonts,
         view,
         settings,
       });
@@ -420,7 +489,7 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
       switch (raw.type) {
         case 'ready': {
           ready = true;
-          sendInit();
+          void sendInit();
           break;
         }
         case 'setTheme': {
@@ -664,6 +733,31 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
     return this.fontsPromise;
   }
 
+  private async loadFontsForEdits(edits: readonly PdfEdit[]): Promise<PdfEditFonts> {
+    const bundled = await this.loadEditFonts();
+    const families = new Set(
+      edits
+        .filter((edit): edit is TextEdit => edit.type === 'text')
+        .map((edit) => edit.fontFamily)
+        .filter((family) => family && family !== DEFAULT_TEXT_FONT_FAMILY),
+    );
+    if (families.size === 0) {
+      return bundled;
+    }
+    const systemFonts: NonNullable<PdfEditFonts['systemFonts']> = {};
+    for (const family of families) {
+      try {
+        const loaded = await loadSystemFont(family);
+        if (loaded) {
+          systemFonts[family] = { bytes: loaded.bytes, faceIndex: loaded.faceIndex };
+        }
+      } catch (error) {
+        this.log(`Could not load system font ${family}: ${String(error)}`);
+      }
+    }
+    return families.size > 0 ? { ...bundled, systemFonts } : bundled;
+  }
+
   /**
    * Builds the bytes to write. Draft edits are always painted on top of the last clean
    * baseline, so undoing a previously saved edit rebuilds the document without it.
@@ -679,7 +773,7 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
       return forSaveAs ? vscode.workspace.fs.readFile(document.uri) : null;
     }
     const base = document.baseBytes ?? (await vscode.workspace.fs.readFile(document.uri));
-    return applyPdfEdits(base, document.edits, await this.loadEditFonts());
+    return applyPdfEdits(base, document.edits, await this.loadFontsForEdits(document.edits));
   }
 
   private reportEditFailure(error: unknown): void {
@@ -700,16 +794,39 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
 
   async saveCustomDocument(document: PdfCustomDocument, token: vscode.CancellationToken): Promise<void> {
     try {
-      const output = await this.buildEditedOutput(document, false);
-      if (output === null) {
-        return;
-      }
+      const docKey = document.uri.toString();
+      const base = document.baseBytes ?? (await vscode.workspace.fs.readFile(document.uri));
+      const edits = document.edits;
+      const output =
+        edits.length === 0
+          ? base.slice()
+          : await applyPdfEdits(base, edits, await this.loadFontsForEdits(edits));
       if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
       }
+      let baselineUri = document.baselineUri;
+      if (edits.length > 0 && !baselineUri) {
+        baselineUri = this.editBaselineUri(docKey);
+        await vscode.workspace.fs.createDirectory(
+          vscode.Uri.joinPath(this.context.globalStorageUri, 'edit-baselines'),
+        );
+        await vscode.workspace.fs.writeFile(baselineUri, base);
+      }
       await vscode.workspace.fs.writeFile(document.uri, output);
-      document.baseBytes = output;
-      document.edits = [];
+      document.baseBytes = base;
+      if (edits.length > 0) {
+        document.baselineUri = baselineUri;
+        await this.context.globalState.update(this.editRecordKey(docKey), {
+          version: 1,
+          edits,
+        });
+      } else {
+        const previousBaseline = document.baselineUri;
+        document.baselineUri = null;
+        await this.clearRecordedEdits(docKey, previousBaseline);
+      }
+      // Saved edit records stay in document.edits so the webview can keep showing them and
+      // allow deleting or changing them later; the baseline lets the next save rebuild.
       document.post?.({ type: 'editsSaved' });
       vscode.window.setStatusBarMessage(getMessages(this.getCurrentLanguage()).host.editSaved, 3000);
       this.log(`Saved PDF edits: ${document.uri.toString()}`);
@@ -747,8 +864,11 @@ export class PdfEditorProvider implements vscode.CustomEditorProvider<PdfCustomD
   }
 
   async revertCustomDocument(document: PdfCustomDocument, _token: vscode.CancellationToken): Promise<void> {
+    const baselineUri = document.baselineUri;
     document.baseBytes = null;
     document.edits = [];
+    document.baselineUri = null;
+    await this.clearRecordedEdits(document.uri.toString(), baselineUri);
     document.post?.({ type: 'editsChanged', edits: [], reload: true });
     this.log(`Reverted PDF edits: ${document.uri.toString()}`);
   }

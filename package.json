@@ -1,8 +1,8 @@
 {
   "name": "honhsi-pdf",
   "displayName": "Honhsi PDF",
-  "description": "在 VS Code 中舒适阅读与编辑 PDF：本地渲染、全屏阅读、高亮/手绘/多语言文本编辑与原文改字、页内书签、文档目录与一键生成目录、可自定义的纸张配色，并可跟随 VS Code 主题。",
-  "version": "0.0.3",
+  "description": "在 VS Code 中舒适阅读与编辑 PDF：本地渲染、全屏阅读、选区高亮/手绘/多语言文本与批注、页内书签、文档目录与一键生成目录、可自定义的纸张配色，并可跟随 VS Code 主题。",
+  "version": "0.0.4",
   "publisher": "honhsi",
   "license": "MIT",
   "icon": "icon.png",
@@ -158,7 +158,7 @@
     "test": "vitest run",
     "test:e2e": "node tests/e2e.mjs",
     "check": "npm run typecheck && npm run test && npm run build",
-    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --no-rewrite-relative-links"
+    "package": "npm run build && vsce package --out honhsi-pdf.vsix --no-dependencies --allow-missing-repository --no-rewrite-relative-links"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

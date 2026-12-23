@@ -119,6 +119,8 @@ export type HostToWebviewMessage =
       generatedOutline?: GeneratedOutline | null;
       /** Pending draft edits restored from a hot-exit backup. */
       edits?: PdfEdit[];
+      /** Installed system font families offered by the text font picker. */
+      systemFonts?: string[];
       view: ReaderView;
       settings: ReaderSettings;
     }

@@ -35,10 +35,16 @@ import {
   type OutlinePageText,
 } from '../shared/outline';
 import {
+  COMMENT_COLORS,
+  COMMENT_ICON_SIZE,
+  COMMENT_PADDING,
+  DEFAULT_COMMENT_COLOR,
+  DEFAULT_COMMENT_FONT_SIZE,
   DEFAULT_HIGHLIGHT_COLOR,
   DEFAULT_INK_COLOR,
   DEFAULT_INK_WIDTH,
   DEFAULT_TEXT_COLOR,
+  DEFAULT_TEXT_FONT_FAMILY,
   DEFAULT_TEXT_FONT_SIZE,
   EDIT_COLOR_HEX,
   EDIT_TEXT_BASELINE_RATIO,
@@ -51,16 +57,19 @@ import {
   MAX_INK_POINTS,
   MAX_PDF_EDITS,
   TEXT_COLORS,
-  TEXT_FONT_SIZES,
+  TEXT_FONT_SIZE_MAX,
+  TEXT_FONT_SIZE_MIN,
   clonePdfEdits,
   isEditorTool,
   sanitizePdfEdits,
+  subtractHighlightRects,
+  type CommentEdit,
   type EditColor,
   type EditorTool,
   type HighlightEdit,
+  type HighlightRect,
   type InkEdit,
   type PdfEdit,
-  type ReplaceTextEdit,
   type TextEdit,
 } from '../shared/edits';
 import {
@@ -121,6 +130,15 @@ const PDF_LINK_ANNOTATION = 2;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_EDIT_HISTORY = 80;
 
+function cssTextFontFamily(family: string): string {
+  const safe = family.replace(/["\\\r\n]/g, '');
+  const primary =
+    family === DEFAULT_TEXT_FONT_FAMILY
+      ? '"Honhsi Noto Sans SC", "Honhsi Noto Sans KR"'
+      : `"${safe}", "Honhsi Noto Sans SC", "Honhsi Noto Sans KR"`;
+  return `${primary}, "Microsoft YaHei", sans-serif`;
+}
+
 type PageStatus = 'idle' | 'queued' | 'rendering' | 'rendered' | 'error';
 type SidebarTab = 'bookmarks' | 'outline' | 'edit';
 type PopoverKind = 'theme' | 'zoom' | 'language';
@@ -137,24 +155,13 @@ interface LinkRectStyle {
   height: number;
 }
 
-interface PdfTextItemMeta {
-  str: string;
-  /** PDF.js text item transform: [a, b, c, d, x, y] in PDF user space. */
-  transform: number[];
-  width: number;
-  height: number;
-}
-
-interface ReplaceComposerTarget {
-  original: string;
+interface CommentComposerTarget {
+  /** Present when an existing comment is being edited. */
+  editId: string | null;
   x: number;
-  baselineY: number;
+  y: number;
   fontSize: number;
-  rectX: number;
-  rectY: number;
-  rectWidth: number;
-  rectHeight: number;
-  layoutWidth: number;
+  color: EditColor;
 }
 
 interface PageView {
@@ -172,17 +179,6 @@ interface PageView {
   textLayer: HTMLDivElement | null;
   linkLayer: HTMLDivElement | null;
   viewport: PdfViewport | null;
-  textItems: Array<PdfTextItemMeta | null> | null;
-}
-
-interface HighlightInteraction {
-  kind: 'highlight';
-  pointerId: number;
-  view: PageView;
-  viewport: PdfViewport;
-  start: [number, number];
-  current: [number, number];
-  preview: HTMLDivElement;
 }
 
 interface InkInteraction {
@@ -194,11 +190,27 @@ interface InkInteraction {
   path: SVGPathElement;
 }
 
-type EditInteraction = HighlightInteraction | InkInteraction;
+interface MoveDragInteraction {
+  kind: 'move';
+  pointerId: number;
+  editId: string;
+  view: PageView;
+  viewport: PdfViewport;
+  start: [number, number];
+  originalX: number;
+  originalY: number;
+  currentX: number;
+  currentY: number;
+  node: HTMLElement;
+}
+
+type EditInteraction = InkInteraction | MoveDragInteraction;
 
 interface TextComposerState {
-  mode: 'insert' | 'replace';
-  replace: ReplaceComposerTarget | null;
+  mode: 'text' | 'comment';
+  comment: CommentComposerTarget | null;
+  /** Present when an existing text edit is being edited. */
+  editId: string | null;
   view: PageView;
   viewport: PdfViewport;
   /** Top-left corner and width in PDF user-space points. */
@@ -206,6 +218,7 @@ interface TextComposerState {
   y: number;
   width: number;
   fontSize: number;
+  fontFamily: string;
   color: EditColor;
   wrapper: HTMLDivElement;
   input: HTMLTextAreaElement;
@@ -506,8 +519,16 @@ class PdfReaderApp {
   private inkWidth: number = DEFAULT_INK_WIDTH;
   private textColor: EditColor = DEFAULT_TEXT_COLOR;
   private textFontSize: number = DEFAULT_TEXT_FONT_SIZE;
+  private textFontFamily: string = DEFAULT_TEXT_FONT_FAMILY;
+  private systemFonts: string[] = [];
+  private editReturnTool: EditorTool | null = null;
+  private commentColor: EditColor = DEFAULT_COMMENT_COLOR;
+  private measureCanvas: HTMLCanvasElement | null = null;
+  private commentTooltip: HTMLDivElement | null = null;
+  private commentTooltipTarget: HTMLElement | null = null;
   private editSequence = 0;
   private editInteraction: EditInteraction | null = null;
+  private highlightSelectionPointerId: number | null = null;
   private textComposer: TextComposerState | null = null;
   private documentRevision = 0;
   private savingEdits = false;
@@ -536,6 +557,7 @@ class PdfReaderApp {
     this.updateLanguageButton();
     this.renderOutline();
     this.app.dataset.editorTool = this.editorTool;
+    this.updateHighlightSelectionColor();
     this.renderEditorPanel();
     this.updateEditCount();
     this.observeViewport();
@@ -752,8 +774,17 @@ class PdfReaderApp {
     this.dom.editorRoot.addEventListener('click', (event: MouseEvent) => {
       this.handleEditorPanelClick(event);
     });
+    this.dom.editorRoot.addEventListener('input', (event: Event) => {
+      this.handleEditorPanelValue(event);
+    });
+    this.dom.editorRoot.addEventListener('change', (event: Event) => {
+      this.handleEditorPanelValue(event);
+    });
     this.dom.pages.addEventListener('pointerdown', (event: PointerEvent) => {
       this.handlePagesPointerDown(event);
+    });
+    this.dom.pages.addEventListener('dblclick', (event: MouseEvent) => {
+      this.handlePagesDoubleClick(event);
     });
     window.addEventListener('pointermove', (event: PointerEvent) => {
       this.handleEditPointerMove(event);
@@ -762,9 +793,24 @@ class PdfReaderApp {
       this.handleEditPointerUp(event);
     });
     window.addEventListener('pointercancel', (event: PointerEvent) => {
+      if (this.highlightSelectionPointerId === event.pointerId) {
+        this.highlightSelectionPointerId = null;
+      }
       if (this.editInteraction?.pointerId === event.pointerId) {
         this.cancelEditInteraction();
       }
+    });
+    this.dom.pages.addEventListener('pointerover', (event: PointerEvent) => {
+      this.handleCommentPointerOver(event);
+    });
+    this.dom.pages.addEventListener('pointerout', (event: PointerEvent) => {
+      this.handleCommentPointerOut(event);
+    });
+    this.dom.pages.addEventListener('focusin', (event: FocusEvent) => {
+      this.handleCommentFocusIn(event);
+    });
+    this.dom.pages.addEventListener('focusout', () => {
+      this.hideCommentTooltip();
     });
 
     this.dom.bookmarksList.addEventListener('click', (event: MouseEvent) => this.handleBookmarkClick(event));
@@ -838,7 +884,14 @@ class PdfReaderApp {
     this.bindMenuNavigation(this.dom.zoomMenu);
     this.bindMenuNavigation(this.dom.languageMenu);
 
-    this.dom.viewer.addEventListener('scroll', () => this.schedulePageDetection(), { passive: true });
+    this.dom.viewer.addEventListener(
+      'scroll',
+      () => {
+        this.hideCommentTooltip();
+        this.schedulePageDetection();
+      },
+      { passive: true },
+    );
     this.dom.viewer.addEventListener('wheel', (event: WheelEvent) => this.handleViewerWheel(event), {
       passive: false,
     });
@@ -980,6 +1033,18 @@ class PdfReaderApp {
   private async handleInit(message: Extract<HostToWebviewMessage, { type: 'init' }>): Promise<void> {
     this.resources = message.resources;
     this.ensureEditFonts(message.resources);
+    const fonts = Array.isArray(message.systemFonts)
+      ? message.systemFonts.filter(
+          (item): item is string => typeof item === 'string' && item.length > 0 && item.length <= 80,
+        )
+      : [];
+    this.systemFonts = Array.from(new Set(fonts));
+    if (
+      this.textFontFamily !== DEFAULT_TEXT_FONT_FAMILY &&
+      !this.systemFonts.includes(this.textFontFamily)
+    ) {
+      this.textFontFamily = DEFAULT_TEXT_FONT_FAMILY;
+    }
     const initialLanguage = isLanguageId(message.settings?.language)
       ? message.settings.language
       : DEFAULT_LANGUAGE;
@@ -1008,6 +1073,7 @@ class PdfReaderApp {
     this.cancelEditInteraction();
     this.cancelTextComposer();
     this.textComposer = null;
+    this.editReturnTool = null;
     this.savingEdits = false;
     this.documentRevision = 0;
     this.editSequence = this.edits.length;
@@ -1065,6 +1131,20 @@ class PdfReaderApp {
       document.head.append(style);
     }
     style.textContent = rules.join('\n');
+    try {
+      void Promise.all([
+        document.fonts.load('16px "Honhsi Noto Sans SC"'),
+        document.fonts.load('16px "Honhsi Noto Sans KR"'),
+      ])
+        .then(() => {
+          if (this.textComposer) {
+            this.resizeTextComposer(this.textComposer);
+          }
+        })
+        .catch(() => undefined);
+    } catch {
+      // Font loading is only needed for text measurements; the reader keeps working without it.
+    }
   }
 
   private async loadDocument(): Promise<void> {
@@ -1274,7 +1354,6 @@ class PdfReaderApp {
       textLayer: null,
       linkLayer: null,
       viewport: null,
-      textItems: null,
     };
   }
 
@@ -1593,7 +1672,6 @@ class PdfReaderApp {
     view.textLayer = null;
     view.linkLayer = null;
     view.viewport = null;
-    view.textItems = null;
     view.el
       .querySelectorAll(
         ':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .editLayer, :scope > .edit-preview, :scope > .page-error',
@@ -2078,37 +2156,14 @@ class PdfReaderApp {
       view.textLayer = textLayerEl;
 
       try {
-        const textContent = await page.getTextContent();
-        if (isStale()) {
-          return;
-        }
         const layer = new pdfjsLib.TextLayer({
-          textContentSource: textContent,
+          textContentSource: page.streamTextContent(),
           container: textLayerEl,
           viewport,
         });
         view.textLayerTask = layer;
         await layer.render();
         view.textLayerTask = null;
-        const divs = layer.textDivs;
-        const items = textContent.items as unknown[];
-        const meta: Array<PdfTextItemMeta | null> = [];
-        for (let index = 0; index < divs.length; index += 1) {
-          const span = divs[index];
-          const item = items[index];
-          if (!span || !isRecord(item) || typeof item.str !== 'string' || !Array.isArray(item.transform)) {
-            meta[index] = null;
-            continue;
-          }
-          span.dataset.textIndex = String(index);
-          meta[index] = {
-            str: item.str,
-            transform: item.transform.map((value) => Number(value) || 0),
-            width: typeof item.width === 'number' && Number.isFinite(item.width) ? item.width : 0,
-            height: typeof item.height === 'number' && Number.isFinite(item.height) ? item.height : 0,
-          };
-        }
-        view.textItems = meta;
       } catch (layerError) {
         view.textLayerTask = null;
         if (!isStale()) {
@@ -2151,7 +2206,6 @@ class PdfReaderApp {
       view.textLayer = null;
       view.linkLayer = null;
       view.viewport = null;
-      view.textItems = null;
       view.el
         .querySelectorAll(
           ':scope > canvas, :scope > .textLayer, :scope > .linkLayer, :scope > .editLayer, :scope > .edit-preview, :scope > .page-error',
@@ -2415,10 +2469,16 @@ class PdfReaderApp {
     }
     this.cancelEditInteraction();
     this.cancelTextComposer();
+    this.editReturnTool = null;
+    this.highlightSelectionPointerId = null;
     this.editorTool = tool;
     this.app.dataset.editorTool = tool;
     this.app.classList.toggle('is-editing', tool !== 'select');
     this.renderEditorPanel();
+  }
+
+  private updateHighlightSelectionColor(): void {
+    this.app.style.setProperty('--editor-highlight-color', EDIT_COLOR_HEX[this.highlightColor]);
   }
 
   private handleEditorPanelClick(event: MouseEvent): void {
@@ -2445,15 +2505,15 @@ class PdfReaderApp {
           this.highlightColor = value as EditColor;
         } else if (palette === 'ink' && (INK_COLORS as readonly string[]).includes(value)) {
           this.inkColor = value as EditColor;
-        } else if (
-          (palette === 'text' || palette === 'replace') &&
-          (TEXT_COLORS as readonly string[]).includes(value)
-        ) {
+        } else if (palette === 'comment' && (COMMENT_COLORS as readonly string[]).includes(value)) {
+          this.commentColor = value as EditColor;
+        } else if (palette === 'text' && (TEXT_COLORS as readonly string[]).includes(value)) {
           this.textColor = value as EditColor;
         } else {
           break;
         }
         this.renderEditorPanel();
+        this.updateHighlightSelectionColor();
         this.updateOpenComposerStyle();
         break;
       }
@@ -2462,15 +2522,6 @@ class PdfReaderApp {
         if ((INK_WIDTHS as readonly number[]).includes(width)) {
           this.inkWidth = width;
           this.renderEditorPanel();
-        }
-        break;
-      }
-      case 'font-size': {
-        const size = Number(value);
-        if ((TEXT_FONT_SIZES as readonly number[]).includes(size)) {
-          this.textFontSize = size;
-          this.renderEditorPanel();
-          this.updateOpenComposerStyle();
         }
         break;
       }
@@ -2505,6 +2556,51 @@ class PdfReaderApp {
     }
   }
 
+  private handleEditorPanelValue(event: Event): void {
+    const target = event.target as HTMLInputElement | HTMLSelectElement | null;
+    if (!target || !this.dom.editorRoot.contains(target)) {
+      return;
+    }
+    const control = target.dataset.editorControl;
+    if (control === 'font-family' && target instanceof HTMLSelectElement) {
+      const value = target.value;
+      if (value === DEFAULT_TEXT_FONT_FAMILY || this.systemFonts.includes(value)) {
+        this.textFontFamily = value;
+        this.updateOpenComposerStyle();
+      } else {
+        target.value = this.textFontFamily;
+      }
+      return;
+    }
+    if (control !== 'font-size' || !(target instanceof HTMLInputElement)) {
+      return;
+    }
+    if (target.value.trim() === '') {
+      if (event.type === 'change') {
+        target.value = String(this.textFontSize);
+      }
+      return;
+    }
+    const value = Number(target.value);
+    if (!Number.isFinite(value)) {
+      if (event.type === 'change') {
+        target.value = String(this.textFontSize);
+      }
+      return;
+    }
+    if (event.type === 'change') {
+      const clamped = clampNumber(Math.round(value * 10) / 10, TEXT_FONT_SIZE_MIN, TEXT_FONT_SIZE_MAX);
+      this.textFontSize = clamped;
+      target.value = String(clamped);
+      this.updateOpenComposerStyle();
+      return;
+    }
+    if (value >= TEXT_FONT_SIZE_MIN && value <= TEXT_FONT_SIZE_MAX) {
+      this.textFontSize = Math.round(value * 10) / 10;
+      this.updateOpenComposerStyle();
+    }
+  }
+
   private renderEditorPanel(): void {
     const root = this.dom.editorRoot;
     const active = document.activeElement;
@@ -2522,9 +2618,9 @@ class PdfReaderApp {
       highlight: 'highlighter',
       ink: 'pencil',
       text: 'type',
-      replace: 'replaceText',
+      comment: 'comment',
     };
-    for (const tool of ['select', 'highlight', 'ink', 'text', 'replace'] as const) {
+    for (const tool of ['select', 'highlight', 'ink', 'text', 'comment'] as const) {
       const button = el('button', 'editor-tool');
       button.type = 'button';
       button.dataset.editorAction = 'tool';
@@ -2548,13 +2644,17 @@ class PdfReaderApp {
           ? HIGHLIGHT_COLORS
           : this.editorTool === 'ink'
             ? INK_COLORS
-            : TEXT_COLORS;
+            : this.editorTool === 'comment'
+              ? COMMENT_COLORS
+              : TEXT_COLORS;
       const selectedColor =
         this.editorTool === 'highlight'
           ? this.highlightColor
           : this.editorTool === 'ink'
             ? this.inkColor
-            : this.textColor;
+            : this.editorTool === 'comment'
+              ? this.commentColor
+              : this.textColor;
       const colorRow = el('div', 'editor-option-row');
       colorRow.append(el('span', 'editor-option-label', t.colorLabel));
       const swatches = el('div', 'editor-swatches');
@@ -2596,22 +2696,38 @@ class PdfReaderApp {
         strokeRow.append(sizes);
         options.append(strokeRow);
       } else if (this.editorTool === 'text') {
+        const fontRow = el('div', 'editor-option-row');
+        fontRow.append(el('span', 'editor-option-label', t.fontLabel));
+        const fontSelect = el('select', 'editor-font-select') as HTMLSelectElement;
+        fontSelect.dataset.editorControl = 'font-family';
+        fontSelect.setAttribute('aria-label', t.fontLabel);
+        const defaultOption = el('option', '', t.defaultFont) as HTMLOptionElement;
+        defaultOption.value = DEFAULT_TEXT_FONT_FAMILY;
+        defaultOption.style.fontFamily = cssTextFontFamily(DEFAULT_TEXT_FONT_FAMILY);
+        fontSelect.append(defaultOption);
+        for (const family of this.systemFonts) {
+          const option = el('option', '', family) as HTMLOptionElement;
+          option.value = family;
+          option.style.fontFamily = cssTextFontFamily(family);
+          fontSelect.append(option);
+        }
+        fontSelect.value = this.textFontFamily;
+        fontRow.append(fontSelect);
+        options.append(fontRow);
+
         const sizeRow = el('div', 'editor-option-row');
         sizeRow.append(el('span', 'editor-option-label', t.fontSizeLabel));
-        const sizes = el('div', 'editor-size-options');
-        for (const size of TEXT_FONT_SIZES) {
-          const button = el('button', 'editor-size-option', String(size));
-          button.type = 'button';
-          button.dataset.editorAction = 'font-size';
-          button.dataset.editorValue = String(size);
-          button.dataset.editorControl = `font-size-${size}`;
-          button.setAttribute('aria-pressed', String(this.textFontSize === size));
-          button.classList.toggle('is-active', this.textFontSize === size);
-          button.setAttribute('aria-label', `${t.fontSizeLabel}: ${size}`);
-          button.title = `${t.fontSizeLabel}: ${size}`;
-          sizes.append(button);
-        }
-        sizeRow.append(sizes);
+        const sizeInput = el('input', 'editor-font-size-input') as HTMLInputElement;
+        sizeInput.type = 'number';
+        sizeInput.min = String(TEXT_FONT_SIZE_MIN);
+        sizeInput.max = String(TEXT_FONT_SIZE_MAX);
+        sizeInput.step = '1';
+        sizeInput.value = String(this.textFontSize);
+        sizeInput.inputMode = 'decimal';
+        sizeInput.setAttribute('aria-label', t.fontSizeLabel);
+        sizeInput.dataset.editorControl = 'font-size';
+        sizeInput.title = `${t.fontSizeLabel}: ${TEXT_FONT_SIZE_MIN}–${TEXT_FONT_SIZE_MAX}`;
+        sizeRow.append(sizeInput);
         options.append(sizeRow);
       }
       fragment.append(options);
@@ -2700,8 +2816,8 @@ class PdfReaderApp {
             ? 'highlighter'
             : edit.type === 'ink'
               ? 'pencil'
-              : edit.type === 'replace-text'
-                ? 'replaceText'
+              : edit.type === 'comment'
+                ? 'comment'
                 : 'type',
           14,
         );
@@ -2710,14 +2826,13 @@ class PdfReaderApp {
             ? t.itemHighlight
             : edit.type === 'ink'
               ? t.itemInk
-              : edit.type === 'replace-text'
-                ? t.itemReplace
+              : edit.type === 'comment'
+                ? t.itemComment
                 : t.itemText;
         kind.append(el('span', '', kindLabel));
         open.append(kind);
-        if (edit.type === 'text' || edit.type === 'replace-text') {
-          const previewText = edit.text.trim().length > 0 ? this.editTextPreview(edit.text) : t.itemCleared;
-          open.append(el('span', 'editor-edit-preview', previewText));
+        if (edit.type === 'text' || edit.type === 'comment') {
+          open.append(el('span', 'editor-edit-preview', this.editTextPreview(edit.text)));
         }
         open.append(el('span', 'editor-edit-page', t.itemPage(edit.page)));
         const remove = el('button', 'editor-edit-delete');
@@ -2870,21 +2985,9 @@ class PdfReaderApp {
     }, 4000);
   }
 
-  private async handleEditsSaved(): Promise<void> {
+  private handleEditsSaved(): void {
     this.savingEdits = false;
-    this.edits = [];
-    this.undoStack = [];
-    this.redoStack = [];
-    this.editorTool = 'select';
-    this.app.dataset.editorTool = this.editorTool;
-    this.app.classList.remove('is-editing');
-    this.cancelEditInteraction();
-    this.cancelTextComposer();
-    this.updateEditCount();
-    this.refreshEditLayers();
     this.renderEditorPanel();
-    this.documentRevision += 1;
-    await this.loadDocument();
     this.showToast(this.t.editor.savedToast);
   }
 
@@ -2897,6 +3000,7 @@ class PdfReaderApp {
     this.app.classList.remove('is-editing');
     this.cancelEditInteraction();
     this.cancelTextComposer();
+    this.editReturnTool = null;
     this.refreshEditLayers();
     this.updateEditCount();
     this.renderEditorPanel();
@@ -2907,7 +3011,7 @@ class PdfReaderApp {
       if (view.viewport && view.status === 'rendered') {
         this.renderEditLayer(view, view.viewport);
       } else {
-        view.el.querySelector(':scope > .editLayer')?.remove();
+        view.el.querySelectorAll(':scope > .editLayer').forEach((node) => node.remove());
       }
     }
   }
@@ -2947,22 +3051,25 @@ class PdfReaderApp {
 
   /** Builds the DOM preview of every draft edit on a rendered page. */
   private renderEditLayer(view: PageView, viewport: PdfViewport): void {
-    view.el.querySelector(':scope > .editLayer')?.remove();
+    this.hideCommentTooltip();
+    view.el.querySelectorAll(':scope > .editLayer').forEach((node) => node.remove());
     const pageEdits = this.edits.filter((edit) => edit.page === view.number);
     if (pageEdits.length === 0) {
       return;
     }
     const layer = el('div', 'editLayer');
-    layer.setAttribute('aria-hidden', 'true');
     let svg: SVGSVGElement | null = null;
+    let commentLayer: HTMLDivElement | null = null;
     for (const edit of pageEdits) {
       if (edit.type === 'highlight') {
-        const node = el('div', 'edit-highlight');
-        node.dataset.editId = edit.id;
-        node.style.backgroundColor = EDIT_COLOR_HEX[edit.color];
-        node.style.opacity = String(HIGHLIGHT_OPACITY);
-        this.placePdfRect(node, edit.x, edit.y, edit.width, edit.height, viewport);
-        layer.append(node);
+        for (const rect of edit.rects) {
+          const node = el('div', 'edit-highlight');
+          node.dataset.editId = edit.id;
+          node.style.backgroundColor = EDIT_COLOR_HEX[edit.color];
+          node.style.opacity = String(HIGHLIGHT_OPACITY);
+          this.placePdfRect(node, rect.x, rect.y, rect.width, rect.height, viewport);
+          layer.append(node);
+        }
       } else if (edit.type === 'ink') {
         if (!svg) {
           svg = document.createElementNS(SVG_NS, 'svg');
@@ -2988,29 +3095,36 @@ class PdfReaderApp {
         node.style.top = `${top}px`;
         node.style.width = `${edit.width * view.scale}px`;
         node.style.fontSize = `${edit.fontSize * view.scale}px`;
+        node.style.fontFamily = cssTextFontFamily(edit.fontFamily ?? DEFAULT_TEXT_FONT_FAMILY);
         node.style.color = EDIT_COLOR_HEX[edit.color];
         layer.append(node);
       } else {
-        const cover = el('div', 'edit-replace-cover');
-        cover.dataset.editId = edit.id;
-        this.placePdfRect(cover, edit.rectX, edit.rectY, edit.rectWidth, edit.rectHeight, viewport);
-        layer.append(cover);
-        if (edit.text.trim().length > 0) {
-          const node = el('div', 'edit-text edit-replace-text');
-          node.dataset.editId = edit.id;
-          node.textContent = edit.text;
-          const topPdf = edit.baselineY + edit.fontSize * EDIT_TEXT_BASELINE_RATIO;
-          const [left, top] = viewport.convertToViewportPoint(edit.x, topPdf);
-          node.style.left = `${left}px`;
-          node.style.top = `${top}px`;
-          node.style.width = `${edit.width * view.scale}px`;
-          node.style.fontSize = `${edit.fontSize * view.scale}px`;
-          node.style.color = EDIT_COLOR_HEX[edit.color];
-          layer.append(node);
+        if (!commentLayer) {
+          commentLayer = el('div', 'editLayer commentLayer');
         }
+        const node = el('button', 'edit-comment-marker');
+        node.type = 'button';
+        node.dataset.editId = edit.id;
+        node.style.setProperty('--comment-color', EDIT_COLOR_HEX[edit.color]);
+        node.style.backgroundColor = EDIT_COLOR_HEX[edit.color];
+        node.style.color = edit.color === 'blue' ? '#ffffff' : '#1f2328';
+        const [left, top] = viewport.convertToViewportPoint(edit.x, edit.y);
+        node.style.left = `${left}px`;
+        node.style.top = `${top}px`;
+        node.style.width = `${COMMENT_ICON_SIZE * view.scale}px`;
+        node.style.height = `${COMMENT_ICON_SIZE * view.scale}px`;
+        node.innerHTML = icon('comment', Math.max(12, Math.round(COMMENT_ICON_SIZE * view.scale * 0.62)));
+        node.setAttribute('aria-label', `${this.t.editor.itemComment}: ${this.editTextPreview(edit.text)}`);
+        node.title = '';
+        commentLayer.append(node);
       }
     }
-    view.el.append(layer);
+    if (layer.childElementCount > 0) {
+      view.el.append(layer);
+    }
+    if (commentLayer) {
+      view.el.append(commentLayer);
+    }
   }
 
   private clientToPdfPoint(
@@ -3027,11 +3141,51 @@ class PdfReaderApp {
   }
 
   private handlePagesPointerDown(event: PointerEvent): void {
-    if (!this.docReady || this.editorTool === 'select' || event.button !== 0 || this.editInteraction) {
+    if (!this.docReady || event.button !== 0 || this.editInteraction) {
       return;
     }
     const target = event.target as Element | null;
     if (!target || target.closest('.text-composer')) {
+      return;
+    }
+    const commentMarker = target.closest<HTMLElement>('.edit-comment-marker');
+    if (commentMarker && this.dom.pages.contains(commentMarker)) {
+      if (
+        this.app.dataset.sidebarTab === 'edit' &&
+        (this.editorTool === 'select' || this.editorTool === 'comment')
+      ) {
+        const edit = this.findComment(commentMarker.dataset.editId);
+        const pageEl = commentMarker.closest<HTMLElement>('.pdf-page');
+        const view = pageEl ? this.views[Number(pageEl.dataset.page) - 1] : undefined;
+        if (edit && view?.viewport && view.status === 'rendered') {
+          event.preventDefault();
+          this.beginMoveDrag(event, commentMarker, edit, view, view.viewport);
+        }
+      }
+      // Block pen/ink/text/selection gestures underneath the marker.
+      event.preventDefault();
+      return;
+    }
+    if (this.app.dataset.sidebarTab === 'edit') {
+      const textNode = target.closest<HTMLElement>('.edit-text');
+      if (
+        textNode &&
+        this.dom.pages.contains(textNode) &&
+        (this.editorTool === 'select' || this.editorTool === 'text')
+      ) {
+        const edit = this.edits.find(
+          (item): item is TextEdit => item.type === 'text' && item.id === textNode.dataset.editId,
+        );
+        const pageEl = textNode.closest<HTMLElement>('.pdf-page');
+        const view = pageEl ? this.views[Number(pageEl.dataset.page) - 1] : undefined;
+        if (edit && view?.viewport && view.status === 'rendered') {
+          event.preventDefault();
+          this.beginMoveDrag(event, textNode, edit, view, view.viewport);
+        }
+        return;
+      }
+    }
+    if (this.editorTool === 'select') {
       return;
     }
     const pageEl = target.closest<HTMLElement>('.pdf-page');
@@ -3043,14 +3197,9 @@ class PdfReaderApp {
     if (!view || !viewport || view.status !== 'rendered') {
       return;
     }
-    if (this.editorTool === 'replace') {
-      const span = target.closest<HTMLElement>('.textLayer span[data-text-index]');
-      if (!span) {
-        this.showToast(this.t.editor.selectTextToReplace);
-        return;
-      }
-      event.preventDefault();
-      this.openReplaceComposer(view, viewport, span);
+    if (this.editorTool === 'highlight') {
+      // Let the browser perform native text selection; pointerup finalizes the selection.
+      this.highlightSelectionPointerId = event.pointerId;
       return;
     }
     event.preventDefault();
@@ -3059,20 +3208,8 @@ class PdfReaderApp {
       this.openTextComposer(view, viewport, point[0], point[1]);
       return;
     }
-    if (this.editorTool === 'highlight') {
-      const preview = el('div', 'edit-highlight edit-preview');
-      preview.style.backgroundColor = EDIT_COLOR_HEX[this.highlightColor];
-      preview.style.opacity = String(HIGHLIGHT_OPACITY);
-      view.el.append(preview);
-      this.editInteraction = {
-        kind: 'highlight',
-        pointerId: event.pointerId,
-        view,
-        viewport,
-        start: point,
-        current: point,
-        preview,
-      };
+    if (this.editorTool === 'comment') {
+      this.openCommentComposer(view, viewport, point[0], point[1]);
       return;
     }
     if (this.editorTool === 'ink') {
@@ -3101,6 +3238,49 @@ class PdfReaderApp {
     }
   }
 
+  /** Double-clicking a placed text box or comment marker opens its content editor. */
+  private handlePagesDoubleClick(event: MouseEvent): void {
+    if (!this.docReady || this.app.dataset.sidebarTab !== 'edit') {
+      return;
+    }
+    const target = event.target as Element | null;
+    if (!target || target.closest('.text-composer')) {
+      return;
+    }
+    const pageEl = target.closest<HTMLElement>('.pdf-page');
+    if (!pageEl || !this.dom.pages.contains(pageEl)) {
+      return;
+    }
+    const view = this.views[Number(pageEl.dataset.page) - 1];
+    const viewport = view?.viewport;
+    if (!view || !viewport || view.status !== 'rendered') {
+      return;
+    }
+    const marker = target.closest<HTMLElement>('.edit-comment-marker');
+    if (marker && this.dom.pages.contains(marker)) {
+      const edit = this.findComment(marker.dataset.editId);
+      if (edit) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.openCommentEditorFromMarker(marker);
+      }
+      return;
+    }
+    const textNode = target.closest<HTMLElement>('.edit-text');
+    if (!textNode || !this.dom.pages.contains(textNode)) {
+      return;
+    }
+    const edit = this.edits.find(
+      (item): item is TextEdit => item.type === 'text' && item.id === textNode.dataset.editId,
+    );
+    if (!edit) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    this.openTextComposer(view, viewport, edit.x, edit.y, edit);
+  }
+
   private handleEditPointerMove(event: PointerEvent): void {
     const interaction = this.editInteraction;
     if (!interaction || event.pointerId !== interaction.pointerId) {
@@ -3108,13 +3288,8 @@ class PdfReaderApp {
     }
     event.preventDefault();
     const point = this.clientToPdfPoint(interaction.view, interaction.viewport, event.clientX, event.clientY);
-    if (interaction.kind === 'highlight') {
-      interaction.current = point;
-      const x = Math.min(interaction.start[0], point[0]);
-      const y = Math.min(interaction.start[1], point[1]);
-      const width = Math.abs(point[0] - interaction.start[0]);
-      const height = Math.abs(point[1] - interaction.start[1]);
-      this.placePdfRect(interaction.preview, x, y, width, height, interaction.viewport);
+    if (interaction.kind === 'move') {
+      this.updateMoveDrag(interaction, point);
       return;
     }
     const last = interaction.points[interaction.points.length - 1];
@@ -3132,40 +3307,36 @@ class PdfReaderApp {
   }
 
   private handleEditPointerUp(event: PointerEvent): void {
+    if (this.highlightSelectionPointerId !== null && this.editorTool === 'highlight') {
+      const pointerId = this.highlightSelectionPointerId;
+      this.highlightSelectionPointerId = null;
+      if (event.pointerId === pointerId) {
+        window.setTimeout(() => this.finalizeHighlightSelection(), 0);
+      }
+      return;
+    }
     const interaction = this.editInteraction;
     if (!interaction || event.pointerId !== interaction.pointerId) {
       return;
     }
-    if (interaction.kind === 'highlight') {
-      const point = this.clientToPdfPoint(
-        interaction.view,
-        interaction.viewport,
-        event.clientX,
-        event.clientY,
-      );
-      interaction.current = point;
-      const x = Math.min(interaction.start[0], point[0]);
-      const y = Math.min(interaction.start[1], point[1]);
-      const width = Math.abs(point[0] - interaction.start[0]);
-      const height = Math.abs(point[1] - interaction.start[1]);
-      const page = interaction.view.number;
-      this.cancelEditInteraction();
-      if (width >= 1 && height >= 1) {
-        const edit: HighlightEdit = {
-          id: this.createEditId('highlight'),
-          type: 'highlight',
-          page,
-          x,
-          y,
-          width,
-          height,
-          color: this.highlightColor,
-        };
-        this.addEdit(edit);
+    const point = this.clientToPdfPoint(interaction.view, interaction.viewport, event.clientX, event.clientY);
+    if (interaction.kind === 'move') {
+      this.updateMoveDrag(interaction, point);
+      const moved =
+        Math.abs(interaction.currentX - interaction.originalX) > 0.05 ||
+        Math.abs(interaction.currentY - interaction.originalY) > 0.05;
+      this.editInteraction = null;
+      interaction.node.classList.remove('is-dragging');
+      if (moved) {
+        const next = this.edits.map((item) =>
+          item.id === interaction.editId
+            ? { ...item, x: interaction.currentX, y: interaction.currentY }
+            : item,
+        );
+        this.applyEditMutation(next);
       }
       return;
     }
-    const point = this.clientToPdfPoint(interaction.view, interaction.viewport, event.clientX, event.clientY);
     const last = interaction.points[interaction.points.length - 1];
     if (last && interaction.points.length < MAX_INK_POINTS) {
       const minDistance = 0.2 / Math.max(0.1, interaction.view.scale);
@@ -3195,60 +3366,360 @@ class PdfReaderApp {
       return;
     }
     this.editInteraction = null;
-    if (interaction.kind === 'highlight') {
-      interaction.preview.remove();
-    } else {
-      interaction.path.parentElement?.remove();
+    if (interaction.kind === 'move') {
+      interaction.node.classList.remove('is-dragging');
+      const [left, top] = interaction.viewport.convertToViewportPoint(
+        interaction.originalX,
+        interaction.originalY,
+      );
+      interaction.node.style.left = `${left}px`;
+      interaction.node.style.top = `${top}px`;
+      return;
+    }
+    interaction.path.parentElement?.remove();
+  }
+
+  private beginMoveDrag(
+    event: PointerEvent,
+    node: HTMLElement,
+    edit: TextEdit | CommentEdit,
+    view: PageView,
+    viewport: PdfViewport,
+  ): void {
+    this.cancelEditInteraction();
+    this.cancelTextComposer();
+    this.hideCommentTooltip();
+    const start = this.clientToPdfPoint(view, viewport, event.clientX, event.clientY);
+    node.classList.add('is-dragging');
+    this.editInteraction = {
+      kind: 'move',
+      pointerId: event.pointerId,
+      editId: edit.id,
+      view,
+      viewport,
+      start,
+      originalX: edit.x,
+      originalY: edit.y,
+      currentX: edit.x,
+      currentY: edit.y,
+      node,
+    };
+  }
+
+  private updateMoveDrag(interaction: MoveDragInteraction, point: [number, number]): void {
+    const edit = this.edits.find(
+      (item): item is TextEdit | CommentEdit =>
+        (item.type === 'text' || item.type === 'comment') && item.id === interaction.editId,
+    );
+    if (!edit) {
+      return;
+    }
+    const dx = point[0] - interaction.start[0];
+    const dy = point[1] - interaction.start[1];
+    const pageWidth = interaction.view.dims.width;
+    const pageHeight = interaction.view.dims.height;
+    const maxX =
+      edit.type === 'text'
+        ? Math.max(2, pageWidth - Math.min(edit.width, pageWidth - 4) - 2)
+        : Math.max(2, pageWidth - COMMENT_ICON_SIZE - 2);
+    const minY =
+      edit.type === 'text' ? edit.fontSize * EDIT_TEXT_BASELINE_RATIO + 2 : COMMENT_ICON_SIZE + 2;
+    const maxY = Math.max(minY, pageHeight - 2);
+    const x = clampNumber(interaction.originalX + dx, 2, maxX);
+    const y = clampNumber(interaction.originalY + dy, minY, maxY);
+    interaction.currentX = x;
+    interaction.currentY = y;
+    const [left, top] = interaction.viewport.convertToViewportPoint(x, y);
+    interaction.node.style.left = `${left}px`;
+    interaction.node.style.top = `${top}px`;
+  }
+
+  private findComment(id: string | undefined): CommentEdit | undefined {
+    return id
+      ? this.edits.find(
+          (item): item is CommentEdit => item.type === 'comment' && item.id === id,
+        )
+      : undefined;
+  }
+
+  private ensureCommentTooltip(): HTMLDivElement {
+    if (this.commentTooltip) {
+      return this.commentTooltip;
+    }
+    const tooltip = document.createElement('div');
+    tooltip.className = 'comment-tooltip';
+    tooltip.setAttribute('role', 'tooltip');
+    tooltip.hidden = true;
+    document.body.append(tooltip);
+    this.commentTooltip = tooltip;
+    return tooltip;
+  }
+
+  private showCommentTooltip(marker: HTMLElement): void {
+    const edit = this.findComment(marker.dataset.editId);
+    if (!edit) {
+      this.hideCommentTooltip();
+      return;
+    }
+    const tooltip = this.ensureCommentTooltip();
+    tooltip.textContent = edit.text;
+    tooltip.style.setProperty('--comment-color', EDIT_COLOR_HEX[edit.color]);
+    tooltip.hidden = false;
+    tooltip.style.visibility = 'hidden';
+    this.commentTooltipTarget = marker;
+    const markerRect = marker.getBoundingClientRect();
+    const tooltipRect = tooltip.getBoundingClientRect();
+    let left = markerRect.right + 10;
+    if (left + tooltipRect.width > window.innerWidth - 8) {
+      left = Math.max(8, markerRect.left - tooltipRect.width - 10);
+    }
+    let top = markerRect.top;
+    if (top + tooltipRect.height > window.innerHeight - 8) {
+      top = Math.max(8, window.innerHeight - tooltipRect.height - 8);
+    }
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+    tooltip.style.visibility = 'visible';
+  }
+
+  private hideCommentTooltip(): void {
+    this.commentTooltipTarget = null;
+    if (this.commentTooltip) {
+      this.commentTooltip.hidden = true;
+      this.commentTooltip.style.visibility = '';
     }
   }
 
-  private openTextComposer(view: PageView, viewport: PdfViewport, pdfX: number, pdfY: number): void {
-    if (this.editorTool !== 'text') {
+  private handleCommentPointerOver(event: PointerEvent): void {
+    const target = event.target as Element | null;
+    const marker = target?.closest<HTMLElement>('.edit-comment-marker');
+    if (!marker || !this.dom.pages.contains(marker)) {
+      return;
+    }
+    const related = event.relatedTarget as Node | null;
+    if (related && marker.contains(related)) {
+      return;
+    }
+    this.showCommentTooltip(marker);
+  }
+
+  private handleCommentPointerOut(event: PointerEvent): void {
+    const target = event.target as Element | null;
+    const marker = target?.closest<HTMLElement>('.edit-comment-marker');
+    if (!marker) {
+      return;
+    }
+    const related = event.relatedTarget as Node | null;
+    if (related && marker.contains(related)) {
+      return;
+    }
+    if (this.commentTooltipTarget === marker) {
+      this.hideCommentTooltip();
+    }
+  }
+
+  private handleCommentFocusIn(event: FocusEvent): void {
+    const target = event.target as Element | null;
+    const marker = target?.closest<HTMLElement>('.edit-comment-marker');
+    if (marker && this.dom.pages.contains(marker)) {
+      this.showCommentTooltip(marker);
+    }
+  }
+
+  private openCommentEditorFromMarker(marker: HTMLElement): void {
+    const edit = this.findComment(marker.dataset.editId);
+    if (!edit) {
+      return;
+    }
+    const view = this.views[edit.page - 1];
+    const viewport = view?.viewport;
+    if (!view || !viewport || view.status !== 'rendered') {
+      return;
+    }
+    this.hideCommentTooltip();
+    this.openCommentComposer(view, viewport, edit.x, edit.y, edit);
+  }
+
+  /** Converts the current native text selection into highlight edit records. */
+  private finalizeHighlightSelection(): void {
+    if (!this.docReady || this.editorTool !== 'highlight') {
+      return;
+    }
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    if (!this.dom.pages.contains(range.commonAncestorContainer)) {
+      return;
+    }
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (rect) => rect.width > 0.5 && rect.height > 0.5,
+    );
+    if (clientRects.length === 0) {
+      return;
+    }
+    const byPage = new Map<number, HighlightRect[]>();
+    for (const clientRect of clientRects) {
+      for (const view of this.views) {
+        const viewport = view.viewport;
+        if (!viewport || view.status !== 'rendered') {
+          continue;
+        }
+        const pageRect = view.el.getBoundingClientRect();
+        if (
+          clientRect.right <= pageRect.left + 0.5 ||
+          clientRect.left >= pageRect.right - 0.5 ||
+          clientRect.bottom <= pageRect.top + 0.5 ||
+          clientRect.top >= pageRect.bottom - 0.5
+        ) {
+          continue;
+        }
+        const [x1, y1] = this.clientToPdfPoint(view, viewport, clientRect.left, clientRect.top);
+        const [x2, y2] = this.clientToPdfPoint(view, viewport, clientRect.right, clientRect.bottom);
+        const rect: HighlightRect = {
+          x: Math.min(x1, x2),
+          y: Math.min(y1, y2),
+          width: Math.abs(x2 - x1),
+          height: Math.abs(y2 - y1),
+        };
+        if (rect.width >= 0.5 && rect.height >= 0.5) {
+          const list = byPage.get(view.number) ?? [];
+          list.push(rect);
+          byPage.set(view.number, list);
+        }
+        break;
+      }
+    }
+    if (byPage.size === 0) {
+      return;
+    }
+    selection.removeAllRanges();
+    for (const [page, rects] of byPage) {
+      const mergedRects = this.mergeHighlightRects(rects);
+      const existingRects = this.edits
+        .filter((edit): edit is HighlightEdit => edit.type === 'highlight' && edit.page === page)
+        .flatMap((edit) => edit.rects);
+      const freshRects = subtractHighlightRects(mergedRects, existingRects);
+      if (freshRects.length === 0) {
+        continue;
+      }
+      const edit: HighlightEdit = {
+        id: this.createEditId('highlight'),
+        type: 'highlight',
+        page,
+        rects: freshRects,
+        color: this.highlightColor,
+      };
+      this.addEdit(edit);
+    }
+  }
+
+  /** Merges touching rectangles on the same line so overlapping spans do not double-darken. */
+  private mergeHighlightRects(rects: readonly HighlightRect[]): HighlightRect[] {
+    const sorted = [...rects].sort((a, b) => b.y - a.y || a.x - b.x);
+    const merged: HighlightRect[] = [];
+    for (const rect of sorted) {
+      const target = merged.find((existing) => {
+        const verticalOverlap = Math.min(existing.y + existing.height, rect.y + rect.height) - Math.max(existing.y, rect.y);
+        return (
+          verticalOverlap >= Math.min(existing.height, rect.height) * 0.55 &&
+          rect.x <= existing.x + existing.width + 1.2 &&
+          rect.x + rect.width >= existing.x - 1.2
+        );
+      });
+      if (!target) {
+        merged.push({ ...rect });
+        continue;
+      }
+      const left = Math.min(target.x, rect.x);
+      const right = Math.max(target.x + target.width, rect.x + rect.width);
+      const top = Math.max(target.y + target.height, rect.y + rect.height);
+      const bottom = Math.min(target.y, rect.y);
+      target.x = left;
+      target.width = right - left;
+      target.y = bottom;
+      target.height = top - bottom;
+    }
+    return merged;
+  }
+
+  private openTextComposer(
+    view: PageView,
+    viewport: PdfViewport,
+    pdfX: number,
+    pdfY: number,
+    existing?: TextEdit,
+  ): void {
+    if (!existing && this.editorTool !== 'text') {
       return;
     }
     if (viewport.rotation !== 0) {
       this.showToast(this.t.editor.rotatedTextUnsupported);
       return;
     }
-    if (this.edits.length >= MAX_PDF_EDITS) {
+    if (!existing && this.edits.length >= MAX_PDF_EDITS) {
       this.showToast(this.t.editor.maxEditsToast);
       return;
+    }
+    const returnTool = existing ? this.editReturnTool ?? this.editorTool : null;
+    if (existing && this.editorTool !== 'text') {
+      this.setEditorTool('text');
+    }
+    if (existing) {
+      this.editReturnTool = returnTool;
+      this.textFontSize = existing.fontSize;
+      this.textColor = existing.color;
+      this.textFontFamily = existing.fontFamily || DEFAULT_TEXT_FONT_FAMILY;
+      this.renderEditorPanel();
+    } else {
+      this.editReturnTool = null;
     }
     this.cancelTextComposer();
     const t = this.t.editor;
     const pageWidth = view.dims.width;
     const pageHeight = view.dims.height;
-    const boxWidth = Math.min(280, Math.max(48, pageWidth - 24));
-    const x = clampNumber(pdfX, 12, Math.max(12, pageWidth - boxWidth - 12));
-    const fontSize = this.textFontSize;
+    const x = existing ? existing.x : clampNumber(pdfX, 12, Math.max(12, pageWidth - 100));
+    const fontSize = existing?.fontSize ?? this.textFontSize;
+    const color = existing?.color ?? this.textColor;
+    const fontFamily = existing?.fontFamily || this.textFontFamily;
     // Keep the composer (three input rows + footer) inside the page when clicking near the bottom.
     const estimatedCssHeight = fontSize * view.scale * (EDIT_TEXT_LINE_HEIGHT * 3) + 86;
     const estimatedPdfHeight = estimatedCssHeight / Math.max(0.1, view.scale);
     const minY = Math.min(pageHeight - 12, estimatedPdfHeight + 4);
-    const y = clampNumber(pdfY, minY, Math.max(minY, pageHeight - 12));
-    const [left, top] = viewport.convertToViewportPoint(x, y);
+    const y = existing ? existing.y : clampNumber(pdfY, minY, Math.max(minY, pageHeight - 12));
+    const displayX = clampNumber(x, 12, Math.max(12, pageWidth - 100));
+    const displayY = clampNumber(y, minY, Math.max(minY, pageHeight - 12));
+    const [left, top] = viewport.convertToViewportPoint(displayX, displayY);
 
     const wrapper = el('div', 'text-composer');
     wrapper.dataset.page = String(view.number);
     wrapper.style.left = `${left}px`;
     wrapper.style.top = `${top}px`;
-    wrapper.style.width = `${Math.max(80, boxWidth * view.scale)}px`;
+    wrapper.style.width = '200px';
 
     const input = el('textarea', 'text-composer-input');
     input.rows = 3;
     input.maxLength = MAX_EDIT_TEXT_LENGTH;
     input.placeholder = t.composerPlaceholder;
-    input.setAttribute('aria-label', t.composerAria);
+    input.setAttribute('aria-label', existing ? t.textEditAria : t.composerAria);
+    input.value = existing?.text ?? '';
     input.style.fontSize = `${fontSize * view.scale}px`;
-    input.style.color = EDIT_COLOR_HEX[this.textColor];
+    input.style.color = EDIT_COLOR_HEX[color];
+    input.style.fontFamily = cssTextFontFamily(fontFamily);
 
     const footer = el('div', 'text-composer-footer');
     const hint = el('span', 'text-composer-hint', t.composerHint);
     const buttons = el('div', 'text-composer-buttons');
     const cancelButton = el('button', 'btn-secondary btn-small text-composer-cancel', t.composerCancel);
     cancelButton.type = 'button';
-    const addButton = el('button', 'btn-primary btn-small text-composer-add', t.composerAdd);
+    const addButton = el(
+      'button',
+      'btn-primary btn-small text-composer-add',
+      existing ? t.textUpdate : t.composerAdd,
+    );
     addButton.type = 'button';
+    addButton.title = existing ? t.textUpdate : t.composerAdd;
     buttons.append(cancelButton, addButton);
     footer.append(hint, buttons);
     wrapper.append(input, footer);
@@ -3259,6 +3730,7 @@ class PdfReaderApp {
         event.preventDefault();
         event.stopPropagation();
         this.cancelTextComposer();
+        this.restoreToolAfterEdit();
         return;
       }
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
@@ -3267,10 +3739,16 @@ class PdfReaderApp {
         this.commitTextComposer();
       }
     });
+    input.addEventListener('input', () => {
+      if (this.textComposer) {
+        this.resizeTextComposer(this.textComposer);
+      }
+    });
     cancelButton.addEventListener('click', (event: MouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
       this.cancelTextComposer();
+      this.restoreToolAfterEdit();
     });
     addButton.addEventListener('click', (event: MouseEvent) => {
       event.preventDefault();
@@ -3279,15 +3757,17 @@ class PdfReaderApp {
     });
 
     this.textComposer = {
-      mode: 'insert',
-      replace: null,
+      mode: 'text',
+      comment: null,
+      editId: existing?.id ?? null,
       view,
       viewport,
       x,
       y,
-      width: boxWidth,
+      width: 0,
       fontSize,
-      color: this.textColor,
+      fontFamily,
+      color,
       wrapper,
       input,
       hint,
@@ -3295,83 +3775,134 @@ class PdfReaderApp {
       cancelButton,
     };
     view.el.append(wrapper);
+    this.resizeTextComposer(this.textComposer);
     input.focus({ preventScroll: true });
+    if (existing) {
+      input.select();
+    }
   }
 
-  /**
-   * Opens the composer above an existing text item. On save the host removes the original
-   * text operators and writes the replacement at the original baseline.
-   */
-  private openReplaceComposer(view: PageView, viewport: PdfViewport, span: HTMLElement): void {
-    if (this.editorTool !== 'replace') {
+  /** Measures the widest line of composer text using the same fonts as the PDF writer. */
+  private measureComposerText(
+    composer: TextComposerState,
+    rawText: string,
+  ): { widthPt: number; widthPx: number } {
+    const scale = Math.max(0.1, composer.view.scale);
+    if (!this.measureCanvas) {
+      this.measureCanvas = document.createElement('canvas');
+    }
+    const context = this.measureCanvas.getContext('2d');
+    const fontPx = composer.fontSize * scale;
+    let widthPx = 0;
+    if (context) {
+      context.font = `${fontPx}px ${cssTextFontFamily(composer.fontFamily)}`;
+      for (const line of rawText.split('\n')) {
+        widthPx = Math.max(widthPx, context.measureText(line).width);
+      }
+    }
+    const maxWidthPt = Math.max(8, composer.view.dims.width - composer.x - 12);
+    if (composer.mode === 'comment') {
+      const natural = widthPx / scale + COMMENT_PADDING * 2 + 4;
+      return { widthPt: clampNumber(natural, 60, Math.min(240, maxWidthPt)), widthPx };
+    }
+    return { widthPt: clampNumber(widthPx / scale + 4, 8, maxWidthPt), widthPx };
+  }
+
+  /** Resizes the composer (and the final text box width) to fit the typed text. */
+  private resizeTextComposer(composer: TextComposerState): void {
+    const measured = this.measureComposerText(composer, composer.input.value);
+    composer.width = measured.widthPt;
+    const scale = Math.max(0.1, composer.view.scale);
+    const availablePx = Math.max(120, (composer.view.dims.width - composer.x - 12) * scale);
+    const desiredPx =
+      composer.mode === 'comment'
+        ? Math.max(200, composer.width * scale + 20)
+        : Math.max(180, measured.widthPx + 42);
+    composer.wrapper.style.width = `${Math.min(availablePx, desiredPx)}px`;
+  }
+
+  private openCommentComposer(
+    view: PageView,
+    viewport: PdfViewport,
+    pdfX: number,
+    pdfY: number,
+    existing?: CommentEdit,
+  ): void {
+    if (!existing && this.editorTool !== 'comment') {
       return;
     }
     if (viewport.rotation !== 0) {
       this.showToast(this.t.editor.rotatedTextUnsupported);
       return;
     }
-    if (this.edits.length >= MAX_PDF_EDITS) {
+    if (!existing && this.edits.length >= MAX_PDF_EDITS) {
       this.showToast(this.t.editor.maxEditsToast);
       return;
     }
-    const index = Number(span.dataset.textIndex);
-    const item = Number.isInteger(index) ? view.textItems?.[index] ?? null : null;
-    if (!item || item.str.trim().length === 0) {
-      this.showToast(this.t.editor.selectTextToReplace);
-      return;
+    const returnTool = existing ? this.editReturnTool ?? this.editorTool : null;
+    if (existing && this.editorTool !== 'comment') {
+      this.setEditorTool('comment');
     }
-    const [a, b, c, d, e, f] = item.transform;
-    if (
-      a === undefined ||
-      b === undefined ||
-      c === undefined ||
-      d === undefined ||
-      e === undefined ||
-      f === undefined ||
-      Math.abs(b) > 0.01 ||
-      Math.abs(c) > 0.01 ||
-      a <= 0 ||
-      d <= 0
-    ) {
-      this.showToast(this.t.editor.rotatedTextUnsupported);
-      return;
-    }
+    this.hideCommentTooltip();
     this.cancelTextComposer();
     this.cancelEditInteraction();
+    if (existing) {
+      this.editReturnTool = returnTool;
+      this.commentColor = existing.color;
+      this.renderEditorPanel();
+    } else {
+      this.editReturnTool = null;
+    }
     const t = this.t.editor;
-    const fontSize = Math.max(3, Math.abs(d));
-    const originalWidth = Math.max(item.width, fontSize * 0.4);
-    const rectX = e - 1.5;
-    const rectY = f - fontSize * 0.35;
-    const rectWidth = originalWidth + 3;
-    const rectHeight = fontSize * 1.45;
     const pageWidth = view.dims.width;
-    const layoutWidth = Math.max(originalWidth, Math.min(260, Math.max(40, pageWidth - e - 12)));
-    const topPdf = f + fontSize * EDIT_TEXT_BASELINE_RATIO;
-    const [left, top] = viewport.convertToViewportPoint(e, topPdf);
+    const pageHeight = view.dims.height;
+    const fontSize = existing?.fontSize ?? DEFAULT_COMMENT_FONT_SIZE;
+    const color = existing?.color ?? this.commentColor;
+    const x = existing
+      ? existing.x
+      : clampNumber(pdfX, 12, Math.max(12, pageWidth - COMMENT_ICON_SIZE - 12));
+    const y = existing
+      ? existing.y
+      : clampNumber(
+          pdfY,
+          COMMENT_ICON_SIZE + 12,
+          Math.max(COMMENT_ICON_SIZE + 12, pageHeight - 12),
+        );
+    const estimatedCssHeight = fontSize * view.scale * (EDIT_TEXT_LINE_HEIGHT * 3) + 86 + 28;
+    const estimatedPdfHeight = estimatedCssHeight / Math.max(0.1, view.scale);
+    const minY = Math.min(pageHeight - 12, estimatedPdfHeight + 4);
+    const displayX = clampNumber(x, 12, Math.max(12, pageWidth - 200));
+    const displayY = clampNumber(y, minY, Math.max(minY, pageHeight - 12));
+    const [left, top] = viewport.convertToViewportPoint(displayX, displayY);
 
-    const wrapper = el('div', 'text-composer text-composer-replace');
+    const wrapper = el('div', 'text-composer text-composer-comment');
     wrapper.dataset.page = String(view.number);
     wrapper.style.left = `${left}px`;
     wrapper.style.top = `${top}px`;
-    wrapper.style.width = `${Math.max(180, layoutWidth * view.scale)}px`;
+    wrapper.style.width = '200px';
+    wrapper.style.setProperty('--comment-color', EDIT_COLOR_HEX[color]);
 
     const input = el('textarea', 'text-composer-input');
     input.rows = 3;
     input.maxLength = MAX_EDIT_TEXT_LENGTH;
-    input.spellcheck = false;
-    input.value = item.str;
-    input.setAttribute('aria-label', t.replaceAria);
-    input.style.fontSize = `${Math.min(Math.max(12, fontSize * view.scale), 28)}px`;
-    input.style.color = EDIT_COLOR_HEX[this.textColor];
+    input.placeholder = t.composerCommentPlaceholder;
+    input.setAttribute('aria-label', existing ? t.composerCommentEditAria : t.composerCommentAria);
+    input.value = existing?.text ?? '';
+    input.style.fontSize = `${fontSize * view.scale}px`;
+    input.style.color = EDIT_COLOR_HEX.black;
 
     const footer = el('div', 'text-composer-footer');
-    const hint = el('span', 'text-composer-hint', t.replaceHint);
+    const hint = el('span', 'text-composer-hint', t.composerHint);
     const buttons = el('div', 'text-composer-buttons');
     const cancelButton = el('button', 'btn-secondary btn-small text-composer-cancel', t.composerCancel);
     cancelButton.type = 'button';
-    const addButton = el('button', 'btn-primary btn-small text-composer-add', t.replaceAction);
+    const addButton = el(
+      'button',
+      'btn-primary btn-small text-composer-add',
+      existing ? t.commentUpdate : t.commentAction,
+    );
     addButton.type = 'button';
+    addButton.title = existing ? t.commentUpdate : t.commentAction;
     buttons.append(cancelButton, addButton);
     footer.append(hint, buttons);
     wrapper.append(input, footer);
@@ -3382,6 +3913,7 @@ class PdfReaderApp {
         event.preventDefault();
         event.stopPropagation();
         this.cancelTextComposer();
+        this.restoreToolAfterEdit();
         return;
       }
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
@@ -3390,10 +3922,16 @@ class PdfReaderApp {
         this.commitTextComposer();
       }
     });
+    input.addEventListener('input', () => {
+      if (this.textComposer) {
+        this.resizeTextComposer(this.textComposer);
+      }
+    });
     cancelButton.addEventListener('click', (event: MouseEvent) => {
       event.preventDefault();
       event.stopPropagation();
       this.cancelTextComposer();
+      this.restoreToolAfterEdit();
     });
     addButton.addEventListener('click', (event: MouseEvent) => {
       event.preventDefault();
@@ -3402,25 +3940,17 @@ class PdfReaderApp {
     });
 
     this.textComposer = {
-      mode: 'replace',
-      replace: {
-        original: item.str,
-        x: e,
-        baselineY: f,
-        fontSize,
-        rectX,
-        rectY,
-        rectWidth,
-        rectHeight,
-        layoutWidth,
-      },
+      mode: 'comment',
+      comment: { editId: existing?.id ?? null, x, y, fontSize, color },
+      editId: existing?.id ?? null,
       view,
       viewport,
-      x: e,
-      y: topPdf,
-      width: layoutWidth,
+      x: displayX,
+      y: displayY,
+      width: 0,
       fontSize,
-      color: this.textColor,
+      fontFamily: DEFAULT_TEXT_FONT_FAMILY,
+      color,
       wrapper,
       input,
       hint,
@@ -3428,8 +3958,11 @@ class PdfReaderApp {
       cancelButton,
     };
     view.el.append(wrapper);
+    this.resizeTextComposer(this.textComposer);
     input.focus({ preventScroll: true });
-    input.select();
+    if (existing) {
+      input.select();
+    }
   }
 
   private updateOpenComposerStyle(): void {
@@ -3437,14 +3970,23 @@ class PdfReaderApp {
     if (!composer) {
       return;
     }
-    composer.color = this.textColor;
-    if (composer.mode === 'insert') {
-      composer.fontSize = this.textFontSize;
-      composer.input.style.fontSize = `${this.textFontSize * composer.view.scale}px`;
+    if (composer.mode === 'comment') {
+      composer.color = this.commentColor;
+      if (composer.comment) {
+        composer.comment.color = this.commentColor;
+      }
+      composer.wrapper.style.setProperty('--comment-color', EDIT_COLOR_HEX[this.commentColor]);
+      composer.input.style.color = EDIT_COLOR_HEX.black;
+      composer.input.style.fontSize = `${composer.fontSize * composer.view.scale}px`;
     } else {
-      composer.input.style.fontSize = `${Math.min(Math.max(12, composer.fontSize * composer.view.scale), 28)}px`;
+      composer.color = this.textColor;
+      composer.fontSize = this.textFontSize;
+      composer.fontFamily = this.textFontFamily;
+      composer.input.style.color = EDIT_COLOR_HEX[this.textColor];
+      composer.input.style.fontSize = `${this.textFontSize * composer.view.scale}px`;
+      composer.input.style.fontFamily = cssTextFontFamily(this.textFontFamily);
     }
-    composer.input.style.color = EDIT_COLOR_HEX[this.textColor];
+    this.resizeTextComposer(composer);
   }
 
   private refreshTextComposerLanguage(): void {
@@ -3453,13 +3995,24 @@ class PdfReaderApp {
       return;
     }
     const t = this.t.editor;
-    const replacing = composer.mode === 'replace';
-    composer.input.placeholder = replacing ? '' : t.composerPlaceholder;
-    composer.input.setAttribute('aria-label', replacing ? t.replaceAria : t.composerAria);
-    composer.hint.textContent = replacing ? t.replaceHint : t.composerHint;
-    composer.addButton.textContent = replacing ? t.replaceAction : t.composerAdd;
+    if (composer.mode === 'comment') {
+      const editing = Boolean(composer.comment?.editId);
+      composer.input.placeholder = t.composerCommentPlaceholder;
+      composer.input.setAttribute('aria-label', editing ? t.composerCommentEditAria : t.composerCommentAria);
+      composer.hint.textContent = t.composerHint;
+      const action = editing ? t.commentUpdate : t.commentAction;
+      composer.addButton.textContent = action;
+      composer.addButton.title = action;
+    } else {
+      const editing = Boolean(composer.editId);
+      composer.input.placeholder = t.composerPlaceholder;
+      composer.input.setAttribute('aria-label', editing ? t.textEditAria : t.composerAria);
+      composer.hint.textContent = t.composerHint;
+      const action = editing ? t.textUpdate : t.composerAdd;
+      composer.addButton.textContent = action;
+      composer.addButton.title = action;
+    }
     composer.cancelButton.textContent = t.composerCancel;
-    composer.addButton.title = replacing ? t.replaceAction : t.composerAdd;
     composer.cancelButton.title = t.composerCancel;
   }
 
@@ -3476,54 +4029,104 @@ class PdfReaderApp {
       truncated = true;
     }
     const hasAstral = /[\u{10000}-\u{10FFFF}]/u.test(text);
+    const measured = this.measureComposerText(composer, text);
+    const editingExisting = Boolean(composer.editId);
     this.cancelTextComposer();
-    if (composer.mode === 'replace' && composer.replace) {
-      const target = composer.replace;
-      if (text === target.original.trim()) {
+    if (text.length === 0) {
+      if (editingExisting) {
+        this.restoreToolAfterEdit();
+      }
+      return;
+    }
+    if (composer.mode === 'comment' && composer.comment) {
+      const target = composer.comment;
+      if (target.editId) {
+        const index = this.edits.findIndex(
+          (item) => item.type === 'comment' && item.id === target.editId,
+        );
+        if (index < 0) {
+          this.restoreToolAfterEdit();
+          return;
+        }
+        const original = this.edits[index] as CommentEdit;
+        if (original.text === text && original.color === target.color) {
+          this.restoreToolAfterEdit();
+          return;
+        }
+        const next = this.edits.slice();
+        next[index] = { ...original, text, width: measured.widthPt, color: target.color };
+        this.applyEditMutation(next);
+        this.restoreToolAfterEdit();
+      } else {
+        const edit: CommentEdit = {
+          id: this.createEditId('comment'),
+          type: 'comment',
+          page: composer.view.number,
+          x: target.x,
+          y: target.y,
+          width: measured.widthPt,
+          fontSize: target.fontSize,
+          color: target.color,
+          text,
+        };
+        this.addEdit(edit);
+      }
+    } else if (composer.editId) {
+      const index = this.edits.findIndex(
+        (item) => item.type === 'text' && item.id === composer.editId,
+      );
+      if (index < 0) {
+        this.restoreToolAfterEdit();
         return;
       }
-      const edit: ReplaceTextEdit = {
-        id: this.createEditId('replace'),
-        type: 'replace-text',
+      const original = this.edits[index] as TextEdit;
+      if (
+        original.text === text &&
+        original.fontSize === composer.fontSize &&
+        original.fontFamily === composer.fontFamily &&
+        original.color === composer.color
+      ) {
+        this.restoreToolAfterEdit();
+        return;
+      }
+      const next = this.edits.slice();
+      next[index] = {
+        ...original,
+        text,
+        width: measured.widthPt,
+        fontSize: composer.fontSize,
+        fontFamily: composer.fontFamily,
+        color: composer.color,
+      };
+      this.applyEditMutation(next);
+      this.restoreToolAfterEdit();
+    } else {
+      const edit: TextEdit = {
+        id: this.createEditId('text'),
+        type: 'text',
         page: composer.view.number,
-        x: target.x,
-        baselineY: target.baselineY,
-        width: target.layoutWidth,
-        fontSize: target.fontSize,
+        x: composer.x,
+        y: composer.y,
+        width: measured.widthPt,
+        fontSize: composer.fontSize,
+        fontFamily: composer.fontFamily,
         color: composer.color,
         text,
-        rectX: target.rectX,
-        rectY: target.rectY,
-        rectWidth: target.rectWidth,
-        rectHeight: target.rectHeight,
       };
       this.addEdit(edit);
-      if (truncated) {
-        this.showToast(this.t.editor.textTooLongToast);
-      } else if (hasAstral) {
-        this.showToast(this.t.editor.unsupportedGlyph);
-      }
-      return;
     }
-    if (text.trim().length === 0) {
-      return;
-    }
-    const edit: TextEdit = {
-      id: this.createEditId('text'),
-      type: 'text',
-      page: composer.view.number,
-      x: composer.x,
-      y: composer.y,
-      width: composer.width,
-      fontSize: composer.fontSize,
-      color: composer.color,
-      text,
-    };
-    this.addEdit(edit);
     if (truncated) {
       this.showToast(this.t.editor.textTooLongToast);
     } else if (hasAstral) {
       this.showToast(this.t.editor.unsupportedGlyph);
+    }
+  }
+
+  private restoreToolAfterEdit(): void {
+    const returnTool = this.editReturnTool;
+    this.editReturnTool = null;
+    if (returnTool && this.editorTool !== returnTool) {
+      this.setEditorTool(returnTool);
     }
   }
 
@@ -3946,6 +4549,7 @@ class PdfReaderApp {
     if (event.key === 'Escape' && this.textComposer) {
       event.preventDefault();
       this.cancelTextComposer();
+      this.restoreToolAfterEdit();
       return;
     }
     if (event.key === 'Escape' && this.editInteraction) {
@@ -4131,6 +4735,7 @@ class PdfReaderApp {
     if (!open && this.editorTool !== 'select') {
       this.cancelEditInteraction();
       this.cancelTextComposer();
+      this.editReturnTool = null;
       this.editorTool = 'select';
       this.app.dataset.editorTool = this.editorTool;
       this.app.classList.remove('is-editing');
@@ -4152,6 +4757,7 @@ class PdfReaderApp {
     if (tab !== 'edit' && this.editorTool !== 'select') {
       this.cancelEditInteraction();
       this.cancelTextComposer();
+      this.editReturnTool = null;
       this.editorTool = 'select';
       this.app.dataset.editorTool = this.editorTool;
       this.app.classList.remove('is-editing');
@@ -4227,7 +4833,8 @@ class PdfReaderApp {
     if (existing) {
       this.startEditingBookmark(existing.id);
     } else {
-      this.startBookmarkAddition('edit');
+      // Favorite directly with an automatic title; renaming stays optional via the toast action.
+      this.startBookmarkAddition('toast');
     }
   }
 

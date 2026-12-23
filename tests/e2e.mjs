@@ -474,15 +474,26 @@ test('bookmarks can be added, renamed, persisted, revisited, deleted, and undone
   await page.waitForSelector('.bookmark-edit-input', { state: 'detached' });
   assert.equal(await page.locator('.bookmark-title').textContent(), '01 · 阅读的安静');
 
-  // Add a second bookmark through the sidebar flow, which opens the inline editor directly.
+  // The sidebar Favorite button saves a bookmark immediately with an automatic title.
   await page.fill('#page-input', '4');
   await page.press('#page-input', 'Enter');
   await waitForCurrentPage(page, 4);
   await page.locator('#add-bookmark-btn').click();
+  await waitForHost(page, () => window.__host.bookmarks.length === 2);
+  await waitForToast(page, '已添加书签');
+  assert.equal(await page.locator('.bookmark-edit-input').count(), 0);
+  const autoSecond = await page.evaluate(() => window.__host.bookmarks.find((bookmark) => bookmark.page === 4));
+  assert.ok(autoSecond && autoSecond.title.length > 0, JSON.stringify(autoSecond));
+  assert.equal(
+    (await page.locator('.bookmark-item.is-current .bookmark-title').innerText()).trim(),
+    autoSecond.title,
+  );
+  // Renaming remains optional through the toast action.
+  await page.locator('.toast-action').click();
   await page.waitForSelector('.bookmark-edit-input');
   await page.fill('.bookmark-edit-input', '重点：开始阅读的三件事');
   await page.press('.bookmark-edit-input', 'Enter');
-  await waitForHost(page, () => window.__host.bookmarks.length === 2);
+  await waitForHost(page, () => window.__host.bookmarks[1]?.title === '重点：开始阅读的三件事');
   await page.waitForFunction(
     () => [...document.querySelectorAll('.bookmark-title')].some((node) => node.textContent === '重点：开始阅读的三件事'),
   );
@@ -1622,35 +1633,35 @@ test('PDF editing: editor panel and its controls are localized in all five langu
     {
       lang: 'zh-CN',
       tab: '编辑',
-      tools: ['浏览', '高亮', '画笔', '文本', '改文字'],
+      tools: ['浏览', '高亮', '画笔', '文本', '批注'],
       save: '保存',
       empty: '还没有编辑',
     },
     {
       lang: 'zh-TW',
       tab: '編輯',
-      tools: ['瀏覽', '螢光標記', '畫筆', '文字', '改文字'],
+      tools: ['瀏覽', '螢光標記', '畫筆', '文字', '批註'],
       save: '儲存',
       empty: '還沒有編輯',
     },
     {
       lang: 'en',
       tab: 'Edit',
-      tools: ['Browse', 'Highlight', 'Draw', 'Text', 'Edit text'],
+      tools: ['Browse', 'Highlight', 'Draw', 'Text', 'Comment'],
       save: 'Save',
       empty: 'No edits yet',
     },
     {
       lang: 'ko',
       tab: '편집',
-      tools: ['둘러보기', '형광펜', '그리기', '텍스트', '글자 편집'],
+      tools: ['둘러보기', '형광펜', '그리기', '텍스트', '주석'],
       save: '저장',
       empty: '아직 편집이 없습니다',
     },
     {
       lang: 'ja',
       tab: '編集',
-      tools: ['閲覧', 'ハイライト', 'ペン', 'テキスト', '文字編集'],
+      tools: ['閲覧', 'ハイライト', 'ペン', 'テキスト', 'コメント'],
       save: '保存',
       empty: 'まだ編集はありません',
     },
@@ -1687,13 +1698,34 @@ test('PDF editing: editor panel and its controls are localized in all five langu
   await page.waitForFunction(() => document.querySelector('#app')?.dataset.language === 'en');
   await page.click('[data-editor-control="tool-text"]');
   assert.equal((await page.locator('.editor-option-label').first().innerText()).trim(), 'Color');
-  assert.equal((await page.locator('.editor-option-label').nth(1).innerText()).trim(), 'Font size');
+  assert.equal((await page.locator('.editor-option-label').nth(1).innerText()).trim(), 'Font');
+  assert.equal((await page.locator('.editor-option-label').nth(2).innerText()).trim(), 'Font size');
+  const fontOptions = await page
+    .locator('[data-editor-control="font-family"] option')
+    .evaluateAll((options) => options.map((option) => ({ value: option.value, label: option.textContent })));
+  assert.equal(fontOptions[0].value, 'builtin');
+  assert.equal(fontOptions[0].label, 'Built-in Noto Sans');
+  assert.ok(fontOptions.some((option) => option.value === 'Microsoft YaHei'), JSON.stringify(fontOptions));
+  const fontInput = page.locator('[data-editor-control="font-family"]');
+  assert.equal(await fontInput.inputValue(), 'builtin');
+  const sizeInput = page.locator('[data-editor-control="font-size"]');
+  assert.equal(await sizeInput.getAttribute('min'), '1');
+  assert.equal(await sizeInput.getAttribute('max'), '100');
+  assert.equal(await sizeInput.getAttribute('list'), null);
+  assert.equal(await sizeInput.inputValue(), '16');
   const box = await page.locator('.pdf-page[data-page="1"]').boundingBox();
   await page.mouse.click(box.x + 150, box.y + 360);
   await page.waitForSelector('.text-composer');
   assert.equal(await page.locator('.text-composer-input').getAttribute('placeholder'), 'Type text to add to the PDF…');
   assert.equal((await page.locator('.text-composer-add').innerText()).trim(), 'Add text');
   assert.equal((await page.locator('.text-composer-cancel').innerText()).trim(), 'Cancel');
+  await page.locator('.text-composer-cancel').click();
+  await page.click('[data-editor-control="tool-comment"]');
+  await page.mouse.click(box.x + 150, box.y + 360);
+  await page.waitForSelector('.text-composer-comment');
+  assert.equal(await page.locator('.text-composer-input').getAttribute('placeholder'), 'Write a comment…');
+  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), 'Add comment');
+  await page.locator('.text-composer-cancel').click();
   assert.deepEqual(errors, []);
   await context.close();
 });
@@ -1708,32 +1740,73 @@ test('PDF editing: highlight and ink drafts support undo, redo, delete, clear an
   });
 
   const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
-  const start = { x: pageBox.x + 90, y: pageBox.y + 120 };
-  const end = { x: pageBox.x + 290, y: pageBox.y + 220 };
+  const firstSpan = page
+    .locator('.pdf-page[data-page="1"] .textLayer span', { hasText: 'Open project website' })
+    .first();
+  const secondSpan = page
+    .locator('.pdf-page[data-page="1"] .textLayer span', { hasText: 'Email the reader team' })
+    .first();
+  const firstSpanBox = await firstSpan.boundingBox();
+  const secondSpanBox = await secondSpan.boundingBox();
   await page.click('[data-editor-control="tool-highlight"]');
   assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'highlight');
-  await page.mouse.move(start.x, start.y);
+  assert.equal(
+    await page.locator('.pdf-page[data-page="1"]').evaluate((node) => getComputedStyle(node).cursor),
+    'text',
+  );
+  assert.equal(
+    await firstSpan.evaluate((node) => getComputedStyle(node).cursor),
+    'text',
+  );
+  await page.mouse.move(firstSpanBox.x + 1, firstSpanBox.y + firstSpanBox.height / 2);
   await page.mouse.down();
-  await page.mouse.move(end.x, end.y, { steps: 8 });
+  await page.mouse.move(
+    secondSpanBox.x + secondSpanBox.width - 1,
+    secondSpanBox.y + secondSpanBox.height / 2,
+    { steps: 12 },
+  );
   await page.mouse.up();
   await page.waitForFunction(() => window.__host.edits.length === 1);
   const highlight = await page.evaluate(() => window.__host.edits[0]);
   assert.equal(highlight.type, 'highlight');
   assert.equal(highlight.page, 1);
   assert.equal(highlight.color, 'yellow');
-  assert.ok(highlight.width > 100 && highlight.height > 50, JSON.stringify(highlight));
-  assert.ok(highlight.x > 0 && highlight.y > 0 && highlight.x + highlight.width <= 612, JSON.stringify(highlight));
-  const highlightBox = await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').boundingBox();
-  assert.ok(Math.abs(highlightBox.x - start.x) <= 2, JSON.stringify({ highlightBox, start }));
-  assert.ok(Math.abs(highlightBox.y - start.y) <= 2, JSON.stringify({ highlightBox, start }));
-  assert.ok(Math.abs(highlightBox.width - (end.x - start.x)) <= 2, JSON.stringify({ highlightBox, start, end }));
-  assert.ok(Math.abs(highlightBox.height - (end.y - start.y)) <= 2, JSON.stringify({ highlightBox, start, end }));
+  assert.ok(Array.isArray(highlight.rects) && highlight.rects.length >= 2, JSON.stringify(highlight));
+  for (const rect of highlight.rects) {
+    assert.ok(rect.width > 10 && rect.height > 4, JSON.stringify(rect));
+    assert.ok(rect.x > 0 && rect.y > 0 && rect.x + rect.width <= 612, JSON.stringify(rect));
+  }
+  const highlightOverlays = page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight');
+  assert.equal(await highlightOverlays.count(), highlight.rects.length);
+  const highlightBox = await highlightOverlays.first().boundingBox();
+  assert.ok(Math.abs(highlightBox.x - firstSpanBox.x) <= 3, JSON.stringify({ highlightBox, firstSpanBox }));
+  assert.ok(Math.abs(highlightBox.width - firstSpanBox.width) <= 4, JSON.stringify({ highlightBox, firstSpanBox }));
+  assert.ok(highlightBox.height > 4 && highlightBox.width > 50, JSON.stringify(highlightBox));
   assert.equal(await page.locator('.editor-edit').count(), 1);
   assert.equal((await page.locator('#edit-count').innerText()).trim(), '1');
   assert.equal(await page.locator('#edit-count').isVisible(), true);
 
+  // Selecting the same text again must not add a duplicate highlight or darken it twice.
+  await page.mouse.move(firstSpanBox.x + 1, firstSpanBox.y + firstSpanBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(
+    secondSpanBox.x + secondSpanBox.width - 1,
+    secondSpanBox.y + secondSpanBox.height / 2,
+    { steps: 12 },
+  );
+  await page.mouse.up();
+  await page.waitForTimeout(180);
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 1);
+  assert.equal(await page.locator('.editor-edit').count(), 1);
+  assert.equal(await highlightOverlays.count(), highlight.rects.length);
+  assert.deepEqual(await page.evaluate(() => window.__host.edits[0].rects), highlight.rects);
+
   // Ink with a non-default color and thickness.
   await page.click('[data-editor-control="tool-ink"]');
+  const inkCursor = await page
+    .locator('.pdf-page[data-page="1"]')
+    .evaluate((node) => getComputedStyle(node).cursor);
+  assert.ok(inkCursor.includes('data:image/svg+xml'), inkCursor);
   await page.click('[data-editor-action="color"][data-editor-palette="ink"][data-editor-value="blue"]');
   await page.click('[data-editor-control="ink-width-6"]');
   const points = [
@@ -1768,7 +1841,7 @@ test('PDF editing: highlight and ink drafts support undo, redo, delete, clear an
   await page.click('[data-editor-control="undo"]');
   await page.waitForFunction(() => window.__host.edits.length === 1);
   assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-ink-layer').count(), 0);
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').count(), 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').count(), highlight.rects.length);
   await page.click('[data-editor-control="redo"]');
   await page.waitForFunction(() => window.__host.edits.length === 2);
   assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-ink-layer path').count(), 1);
@@ -1786,7 +1859,7 @@ test('PDF editing: highlight and ink drafts support undo, redo, delete, clear an
   assert.equal(await page.locator('#edit-count').isVisible(), false);
   await page.click('[data-editor-control="undo"]');
   await page.waitForFunction(() => window.__host.edits.length === 2);
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').count(), 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-highlight').count(), highlight.rects.length);
   assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-ink-layer path').count(), 1);
 
   // Overlays stay aligned with the page when zooming.
@@ -1810,10 +1883,10 @@ test('PDF editing: highlight and ink drafts support undo, redo, delete, clear an
   });
   assert.ok(zoomed.pageWidth > zoomBefore * 1.2, JSON.stringify({ zoomBefore, zoomed }));
   assert.ok(
-    Math.abs(zoomed.highlightWidth / zoomed.pageWidth - highlight.width / 612) < 0.002,
+    Math.abs(zoomed.highlightWidth / zoomed.pageWidth - highlight.rects[0].width / 612) < 0.002,
     JSON.stringify({ zoomed, highlight }),
   );
-  assert.equal(zoomed.highlights, 1);
+  assert.equal(zoomed.highlights, highlight.rects.length);
   assert.equal(zoomed.inkPaths, 1);
 
   // Leaving the editor tab returns the page to normal reading/click mode.
@@ -1834,7 +1907,17 @@ test('PDF editing: multilingual text drafts, keyboard shortcuts and font preview
     return button instanceof HTMLButtonElement && !button.disabled;
   });
   await page.click('[data-editor-control="tool-text"]');
-  await page.click('[data-editor-control="font-size-20"]');
+  await page.locator('[data-editor-control="font-family"]').selectOption('Microsoft YaHei');
+  const initialSizeInput = page.locator('[data-editor-control="font-size"]');
+  await initialSizeInput.fill('150');
+  await initialSizeInput.press('Tab');
+  assert.equal(await initialSizeInput.inputValue(), '100');
+  await initialSizeInput.fill('0');
+  await initialSizeInput.press('Tab');
+  assert.equal(await initialSizeInput.inputValue(), '1');
+  await initialSizeInput.fill('20');
+  await initialSizeInput.press('Tab');
+  assert.equal(await initialSizeInput.inputValue(), '20');
   await page.click('[data-editor-action="color"][data-editor-palette="text"][data-editor-value="blue"]');
   const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
   await page.mouse.click(pageBox.x + 130, pageBox.y + 360);
@@ -1844,7 +1927,13 @@ test('PDF editing: multilingual text drafts, keyboard shortcuts and font preview
     true,
   );
   const sample = 'Hello 世界\n日本語のテスト\n한국어 편집\n繁體中文';
-  await page.locator('.text-composer-input').fill(sample);
+  const composerInput = page.locator('.text-composer-input');
+  await composerInput.fill('Hi');
+  const shortComposer = await page.locator('.text-composer').boundingBox();
+  await composerInput.fill('A much longer line with 世界 and 한국어');
+  const longComposer = await page.locator('.text-composer').boundingBox();
+  assert.ok(longComposer.width > shortComposer.width + 30, JSON.stringify({ shortComposer, longComposer }));
+  await composerInput.fill(sample);
   await page.click('.text-composer-add');
   await page.waitForFunction(() => window.__host.edits.length === 1);
   const edit = await page.evaluate(() => window.__host.edits[0]);
@@ -1852,17 +1941,33 @@ test('PDF editing: multilingual text drafts, keyboard shortcuts and font preview
   assert.equal(edit.page, 1);
   assert.equal(edit.text, sample);
   assert.equal(edit.fontSize, 20);
+  assert.equal(edit.fontFamily, 'Microsoft YaHei');
   assert.equal(edit.color, 'blue');
-  assert.ok(edit.width > 40 && edit.width <= 280, JSON.stringify(edit));
+  assert.ok(edit.width > 80 && edit.width < 280, JSON.stringify(edit));
   assert.equal(await page.locator('.text-composer').count(), 0);
   const overlay = page.locator('.pdf-page[data-page="1"] .editLayer .edit-text');
   assert.equal(await overlay.count(), 1);
   assert.equal(await overlay.textContent(), sample);
+  const overlayBox = await overlay.boundingBox();
+  const firstPageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  assert.ok(
+    Math.abs(overlayBox.width - (edit.width / 612) * firstPageBox.width) <= 2,
+    JSON.stringify({ overlayBox, edit, firstPageBox }),
+  );
   const overlayStyle = await overlay.evaluate((node) => {
     const style = getComputedStyle(node);
-    return { color: style.color, fontSize: Number.parseFloat(style.fontSize) };
+    return {
+      color: style.color,
+      fontSize: Number.parseFloat(style.fontSize),
+      fontFamily: style.fontFamily,
+      backgroundColor: style.backgroundColor,
+      boxShadow: style.boxShadow,
+    };
   });
   assert.equal(overlayStyle.color, 'rgb(25, 113, 194)');
+  assert.ok(overlayStyle.fontFamily.includes('Microsoft YaHei'), overlayStyle.fontFamily);
+  assert.equal(overlayStyle.backgroundColor, 'rgba(0, 0, 0, 0)');
+  assert.equal(overlayStyle.boxShadow, 'none');
   assert.ok(overlayStyle.fontSize > 20, JSON.stringify(overlayStyle));
 
   // The bundled SC/KR fonts are available to the preview so CJK, kana and Hangul render.
@@ -1881,12 +1986,15 @@ test('PDF editing: multilingual text drafts, keyboard shortcuts and font preview
   assert.ok(fontStatus.faces.length >= 2, JSON.stringify(fontStatus));
 
   // Ctrl+Enter commits the composer; Escape discards it.
-  await page.mouse.click(pageBox.x + 130, pageBox.y + 480);
+  await page.mouse.click(pageBox.x + 430, pageBox.y + 480);
   await page.waitForSelector('.text-composer');
   await page.locator('.text-composer-input').fill('Second note');
   await page.locator('.text-composer-input').press('Control+Enter');
   await page.waitForFunction(() => window.__host.edits.length === 2);
-  assert.equal(await page.evaluate(() => window.__host.edits[1].text), 'Second note');
+  const secondEdit = await page.evaluate(() => window.__host.edits[1]);
+  assert.equal(secondEdit.text, 'Second note');
+  assert.ok(secondEdit.width < edit.width, JSON.stringify({ secondEdit, firstEdit: edit }));
+  assert.ok(secondEdit.width < 140, JSON.stringify(secondEdit));
   await page.mouse.click(pageBox.x + 130, pageBox.y + 600);
   await page.waitForSelector('.text-composer');
   await page.locator('.text-composer-input').fill('Discard me');
@@ -1899,11 +2007,126 @@ test('PDF editing: multilingual text drafts, keyboard shortcuts and font preview
   await page.locator('.editor-edit-delete').last().click();
   await page.waitForFunction(() => window.__host.edits.length === 1);
   assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-text').count(), 1);
+
+  // Browse mode can drag a placed text box with the left mouse button; one undo reverts the drag.
+  await page.click('[data-editor-control="tool-select"]');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'select');
+  const textOverlay = page.locator('.pdf-page[data-page="1"] .editLayer .edit-text');
+  const beforeDragBox = await textOverlay.boundingBox();
+  const beforeDrag = await page.evaluate(() => window.__host.edits[0]);
+  await page.mouse.move(beforeDragBox.x + 14, beforeDragBox.y + 14);
+  await page.mouse.down();
+  await page.mouse.move(beforeDragBox.x + 74, beforeDragBox.y + 54, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForFunction(
+    (original) => Math.abs(window.__host.edits[0].x - original.x) > 1 || Math.abs(window.__host.edits[0].y - original.y) > 1,
+    beforeDrag,
+  );
+  const dragged = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(dragged.type, 'text');
+  assert.equal(dragged.text, beforeDrag.text);
+  assert.equal(dragged.width, beforeDrag.width);
+  assert.ok(dragged.x > beforeDrag.x + 20, JSON.stringify({ beforeDrag, dragged }));
+  assert.ok(dragged.y < beforeDrag.y - 10, JSON.stringify({ beforeDrag, dragged }));
+  const afterDragBox = await textOverlay.boundingBox();
+  assert.ok(afterDragBox.x > beforeDragBox.x + 25, JSON.stringify({ beforeDragBox, afterDragBox }));
+  assert.ok(afterDragBox.y > beforeDragBox.y + 15, JSON.stringify({ beforeDragBox, afterDragBox }));
+  assert.equal(await page.locator('.text-composer').count(), 0);
+
+  await page.click('[data-editor-control="undo"]');
+  await page.waitForFunction(
+    (original) => {
+      const edit = window.__host.edits[0];
+      return edit && Math.abs(edit.x - original.x) < 0.05 && Math.abs(edit.y - original.y) < 0.05;
+    },
+    beforeDrag,
+  );
+  const restoredBox = await textOverlay.boundingBox();
+  assert.ok(Math.abs(restoredBox.x - beforeDragBox.x) <= 1 && Math.abs(restoredBox.y - beforeDragBox.y) <= 1);
+  await page.click('[data-editor-control="redo"]');
+  await page.waitForFunction(
+    (target) => window.__host.edits[0] && Math.abs(window.__host.edits[0].x - target.x) < 0.05,
+    dragged,
+  );
+
+  // Double-clicking the text box in Browse opens an editor prefilled with its content.
+  await textOverlay.dblclick();
+  await page.waitForSelector('.text-composer');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'text');
+  assert.equal(await page.locator('.editor-tool[aria-pressed="true"]').getAttribute('data-editor-tool'), 'text');
+  assert.equal(await page.locator('[data-editor-control="font-family"]').inputValue(), 'Microsoft YaHei');
+  assert.equal(await page.locator('[data-editor-control="font-size"]').inputValue(), '20');
+  const editTextInput = page.locator('.text-composer-input');
+  assert.equal(await editTextInput.inputValue(), sample);
+  assert.equal(await editTextInput.getAttribute('aria-label'), '编辑文本');
+  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), '保存修改');
+  await page.locator('[data-editor-control="font-family"]').selectOption('SimSun');
+  const editedSizeInput = page.locator('[data-editor-control="font-size"]');
+  await editedSizeInput.fill('28');
+  await editedSizeInput.press('Tab');
+  assert.equal(await editedSizeInput.inputValue(), '28');
+  const editedText = '编辑后的文字\nEdited note 한국어';
+  await editTextInput.fill(editedText);
+  await page.click('.text-composer-add');
+  await page.waitForFunction((expected) => window.__host.edits[0]?.text === expected, editedText);
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'select');
+  assert.equal(await page.locator('.editor-tool[aria-pressed="true"]').getAttribute('data-editor-tool'), 'select');
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 1);
+  const edited = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(edited.id, dragged.id);
+  assert.equal(edited.x, dragged.x);
+  assert.equal(edited.y, dragged.y);
+  assert.equal(edited.color, dragged.color);
+  assert.equal(edited.fontFamily, 'SimSun');
+  assert.equal(edited.fontSize, 28);
+  assert.equal(await textOverlay.textContent(), editedText);
+  assert.ok(
+    (await textOverlay.evaluate((node) => getComputedStyle(node).fontFamily)).includes('SimSun'),
+  );
+
+  // Inserted text can be selected with the Highlight tool like original PDF text.
+  const firstLineRect = await textOverlay.evaluate((node) => {
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    const textNode = walker.nextNode();
+    if (!textNode) {
+      return null;
+    }
+    const value = textNode.textContent || '';
+    const newline = value.indexOf('\n');
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, newline >= 0 ? newline : value.length);
+    const rect = Array.from(range.getClientRects()).find((item) => item.width > 1 && item.height > 1);
+    return rect ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom } : null;
+  });
+  assert.ok(firstLineRect, 'expected a selectable first line in the inserted text');
+  await page.click('[data-editor-control="tool-highlight"]');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'highlight');
+  assert.equal(
+    await textOverlay.evaluate((node) => getComputedStyle(node).cursor),
+    'text',
+  );
+  const insertedLineCenterY = (firstLineRect.top + firstLineRect.bottom) / 2;
+  await page.mouse.move(firstLineRect.left + 1, insertedLineCenterY);
+  await page.mouse.down();
+  await page.mouse.move(firstLineRect.right - 1, insertedLineCenterY, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  const textHighlight = await page.evaluate(() => window.__host.edits[1]);
+  assert.equal(textHighlight.type, 'highlight');
+  assert.equal(textHighlight.page, 1);
+  assert.equal(textHighlight.color, 'yellow');
+  assert.ok(textHighlight.rects.length >= 1, JSON.stringify(textHighlight));
+  assert.equal(
+    await page.locator('.editLayer .edit-highlight').count(),
+    textHighlight.rects.length,
+  );
+  assert.equal(await page.locator('.editLayer .edit-text').textContent(), editedText);
   assert.deepEqual(errors, []);
   await context.close();
 });
 
-test('PDF editing: saving sends drafts to the host, clears them and reloads the document', async () => {
+test('PDF editing: saved records persist, reload and can still be deleted', async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
   await page.click('#tab-edit');
@@ -1912,148 +2135,300 @@ test('PDF editing: saving sends drafts to the host, clears them and reloads the 
     return button instanceof HTMLButtonElement && !button.disabled;
   });
   await page.click('[data-editor-control="tool-highlight"]');
-  const firstBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
-  await page.mouse.move(firstBox.x + 90, firstBox.y + 120);
+  const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  const selectable = page
+    .locator('.pdf-page[data-page="1"] .textLayer span', { hasText: 'Open project website' })
+    .first();
+  const selectableBox = await selectable.boundingBox();
+  await page.mouse.move(selectableBox.x + 1, selectableBox.y + selectableBox.height / 2);
   await page.mouse.down();
-  await page.mouse.move(firstBox.x + 250, firstBox.y + 190, { steps: 6 });
+  await page.mouse.move(selectableBox.x + selectableBox.width - 1, selectableBox.y + selectableBox.height / 2, {
+    steps: 6,
+  });
   await page.mouse.up();
   await page.waitForFunction(() => window.__host.edits.length === 1);
   const firstEdit = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(firstEdit.type, 'highlight');
+  assert.ok(firstEdit.rects.length >= 1, JSON.stringify(firstEdit));
 
+  // Saving keeps the record list, overlays and edit history available.
   await page.click('[data-editor-control="save"]');
   await page.waitForFunction(() => window.__host.saveRequests === 1);
   await page.waitForFunction(() => window.__host.savedEdits.length === 1);
   assert.equal(await page.evaluate(() => window.__host.savedEdits[0].type), 'highlight');
-  assert.equal(await page.evaluate(() => window.__host.savedEdits[0].width), firstEdit.width);
-  await page.waitForFunction(() => document.querySelector('#app')?.dataset.editCount === '0');
-  await waitForReady(page, 1);
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer').count(), 0);
-  assert.equal(await page.locator('.editor-edit').count(), 0);
-  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'select');
+  assert.deepEqual(await page.evaluate(() => window.__host.savedEdits[0].rects), firstEdit.rects);
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 1);
+  assert.equal(await page.locator('.editor-edit').count(), 1);
+  assert.equal(await page.locator('#edit-count').innerText(), '1');
+  assert.equal(await page.locator('.editLayer .edit-highlight').count(), firstEdit.rects.length);
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'highlight');
   await page.waitForFunction(() => document.querySelector('.toast-message')?.textContent?.includes('PDF 编辑已保存'));
 
-  // Ctrl+S uses the same save path for a new ink draft.
+  // Adding another edit after saving keeps the earlier saved record too.
   await page.click('[data-editor-control="tool-ink"]');
-  const secondBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
-  await page.mouse.move(secondBox.x + 100, secondBox.y + 300);
+  await page.mouse.move(pageBox.x + 100, pageBox.y + 300);
   await page.mouse.down();
-  await page.mouse.move(secondBox.x + 200, secondBox.y + 350, { steps: 6 });
+  await page.mouse.move(pageBox.x + 200, pageBox.y + 350, { steps: 6 });
   await page.mouse.up();
-  await page.waitForFunction(() => window.__host.edits.length === 1);
+  await page.waitForFunction(() => window.__host.edits.length === 2);
   await page.keyboard.press('Control+s');
   await page.waitForFunction(() => window.__host.saveRequests === 2);
-  await page.waitForFunction(() => window.__host.savedEdits[0]?.type === 'ink');
-  await page.waitForFunction(() => document.querySelector('#app')?.dataset.editCount === '0');
+  await page.waitForFunction(() => window.__host.savedEdits.length === 2);
+  assert.deepEqual(
+    await page.evaluate(() => window.__host.savedEdits.map((edit) => edit.type)),
+    ['highlight', 'ink'],
+  );
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 2);
+  assert.equal(await page.locator('.editor-edit').count(), 2);
+  assert.equal(await page.locator('.editLayer .edit-highlight').count(), firstEdit.rects.length);
+  assert.equal(await page.locator('.editLayer .edit-ink-layer path').count(), 1);
+
+  // Reopening the mock document restores saved records from storage.
+  await page.reload();
   await waitForReady(page, 1);
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer').count(), 0);
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  await page.waitForFunction(() => document.querySelectorAll('.editor-edit').length === 2);
+  assert.equal(await page.locator('.editor-edit').count(), 2);
+  assert.equal(await page.locator('.editLayer .edit-highlight').count(), firstEdit.rects.length);
+  assert.equal(await page.locator('.editLayer .edit-ink-layer path').count(), 1);
+
+  // A saved highlight can be deleted and the next save writes the reduced record set.
+  await page.locator('.editor-edit-delete').first().click();
+  await page.waitForFunction(() => window.__host.edits.length === 1 && window.__host.edits[0].type === 'ink');
+  assert.equal(await page.locator('.editor-edit').count(), 1);
+  assert.equal(await page.locator('.editLayer .edit-highlight').count(), 0);
+  assert.equal(await page.locator('.editLayer .edit-ink-layer path').count(), 1);
+  await page.click('[data-editor-control="save"]');
+  await page.waitForFunction(() => window.__host.saveRequests === 1);
+  await page.waitForFunction(() => window.__host.savedEdits.length === 1);
+  assert.equal(await page.evaluate(() => window.__host.savedEdits[0].type), 'ink');
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 1);
+  assert.equal(await page.locator('.editor-edit').count(), 1);
+
+  await page.reload();
+  await waitForReady(page, 1);
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  await page.waitForFunction(() => document.querySelectorAll('.editor-edit').length === 1);
+  assert.equal(await page.evaluate(() => window.__host.edits[0].type), 'ink');
+  assert.equal(await page.locator('.editLayer .edit-highlight').count(), 0);
+  assert.equal(await page.locator('.editLayer .edit-ink-layer path').count(), 1);
+
+  // Deleting the final saved record and saving clears the stored record list as well.
+  await page.locator('.editor-edit-delete').first().click();
+  await page.waitForFunction(() => window.__host.edits.length === 0);
+  assert.equal(await page.locator('.editor-edit').count(), 0);
+  assert.equal(await page.locator('.editLayer').count(), 0);
+  await page.click('[data-editor-control="save"]');
+  await page.waitForFunction(() => window.__host.saveRequests === 1);
+  await page.waitForFunction(() => window.__host.savedEdits.length === 0);
+  await page.reload();
+  await waitForReady(page, 1);
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => window.__host.edits.length === 0);
+  assert.equal(await page.locator('.editor-edit').count(), 0);
+  assert.equal(await page.locator('.editLayer').count(), 0);
   assert.deepEqual(errors, []);
   await context.close();
 });
 
-test('PDF editing: original text can be replaced, cleared, undone and previewed live', async () => {
+test('PDF editing: comment icons drag in Browse, show content on hover and edit on double-click', async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const { page, errors } = await openReader(context, { file: 'links.pdf', kind: 'dark' });
   await page.click('#tab-edit');
   await page.waitForFunction(() => {
-    const button = document.querySelector('[data-editor-control="tool-replace"]');
+    const button = document.querySelector('[data-editor-control="tool-comment"]');
     return button instanceof HTMLButtonElement && !button.disabled;
   });
-  await page.click('[data-editor-control="tool-replace"]');
-  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'replace');
-  await page.click('[data-editor-action="color"][data-editor-palette="replace"][data-editor-value="blue"]');
-  // Only the color row is relevant for replacing existing text; font size comes from the original.
-  assert.equal(await page.locator('.editor-option-row').count(), 1);
-  assert.equal(await page.locator('[data-editor-control^="font-size-"]').count(), 0);
+  await page.click('[data-editor-control="tool-comment"]');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'comment');
+  assert.equal(await page.locator('[data-editor-action="color"][data-editor-palette="comment"]').count(), 4);
+  const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
+  const firstClick = { x: pageBox.x + 110, y: pageBox.y + 370 };
+  await page.mouse.click(firstClick.x, firstClick.y);
+  await page.waitForSelector('.text-composer-comment');
+  const composer = page.locator('.text-composer-comment');
+  const composerInput = composer.locator('.text-composer-input');
+  assert.equal(await composerInput.inputValue(), '');
+  await composerInput.fill('Hi');
+  const shortComposer = await composer.boundingBox();
+  await composerInput.fill('A much longer comment line with 世界 and 한국어');
+  const longComposer = await composer.boundingBox();
+  assert.ok(longComposer.width > shortComposer.width + 30, JSON.stringify({ shortComposer, longComposer }));
 
-  const spanFor = (text) =>
-    page.locator('.pdf-page[data-page="1"] .textLayer span[data-text-index]', { hasText: text }).first();
-  const heading = spanFor('Honhsi PDF link fixture');
-  assert.equal((await heading.innerText()).trim(), 'Honhsi PDF link fixture');
-  const headingBox = await heading.boundingBox();
-  await heading.click();
-  await page.waitForSelector('.text-composer-replace');
-  assert.equal(await page.locator('.text-composer-input').inputValue(), 'Honhsi PDF link fixture');
-  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), '替换文字');
-  await page.locator('.text-composer-input').fill('Honhsi 新版标题');
+  const originalText = '请检查这一节。\nPlease review 한글 메모';
+  await composerInput.fill(originalText);
   await page.click('.text-composer-add');
   await page.waitForFunction(() => window.__host.edits.length === 1);
-  const replacement = await page.evaluate(() => window.__host.edits[0]);
-  assert.equal(replacement.type, 'replace-text');
-  assert.equal(replacement.page, 1);
-  assert.equal(replacement.text, 'Honhsi 新版标题');
-  assert.equal(replacement.color, 'blue');
-  assert.ok(Math.abs(replacement.fontSize - 24) < 0.05, JSON.stringify(replacement));
-  assert.ok(Math.abs(replacement.x - 72) < 0.1 && Math.abs(replacement.baselineY - 730) < 0.1, JSON.stringify(replacement));
-  assert.ok(replacement.width >= replacement.rectWidth - 3 && replacement.width > 200, JSON.stringify(replacement));
+  const comment = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(comment.type, 'comment');
+  assert.equal(comment.page, 1);
+  assert.equal(comment.color, 'yellow');
+  assert.equal(comment.fontSize, 12);
+  assert.equal(comment.text, originalText);
+  assert.ok(comment.width >= 60 && comment.width <= 240, JSON.stringify(comment));
   assert.equal(await page.locator('.text-composer').count(), 0);
-  const cover = page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-cover');
-  const replacementOverlay = page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-text');
-  assert.equal(await cover.count(), 1);
-  assert.equal(await replacementOverlay.count(), 1);
-  assert.equal(await replacementOverlay.innerText(), 'Honhsi 新版标题');
-  const coverBox = await cover.boundingBox();
-  const pageBox = await page.locator('.pdf-page[data-page="1"]').boundingBox();
-  const pageScale = pageBox.width / 612;
-  assert.ok(Math.abs(coverBox.x - (pageBox.x + replacement.rectX * pageScale)) <= 1, JSON.stringify({ coverBox, replacement }));
-  assert.ok(Math.abs(coverBox.y - (pageBox.y + (792 - replacement.rectY - replacement.rectHeight) * pageScale)) <= 1, JSON.stringify({ coverBox, replacement }));
-  assert.ok(Math.abs(coverBox.width - replacement.rectWidth * pageScale) <= 1, JSON.stringify({ coverBox, replacement }));
-  assert.ok(Math.abs(coverBox.height - replacement.rectHeight * pageScale) <= 1, JSON.stringify({ coverBox, replacement }));
-  assert.ok(coverBox.x < headingBox.x && coverBox.y < headingBox.y, JSON.stringify({ coverBox, headingBox }));
-  assert.ok(coverBox.x + coverBox.width > headingBox.x + 4, JSON.stringify({ coverBox, headingBox }));
-  assert.ok((await page.locator('.editor-edit').last().innerText()).includes('改文字'));
+
+  const markers = page.locator('.pdf-page[data-page="1"] .editLayer .edit-comment-marker');
+  assert.equal(await markers.count(), 1);
+  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-comment').count(), 0);
+  const markerBox = await markers.first().boundingBox();
+  assert.ok(Math.abs(markerBox.x - firstClick.x) <= 2, JSON.stringify({ markerBox, firstClick }));
+  assert.ok(Math.abs(markerBox.y - firstClick.y) <= 2, JSON.stringify({ markerBox, firstClick }));
+  const expectedIconSize = (14 / 612) * pageBox.width;
+  assert.ok(Math.abs(markerBox.width - expectedIconSize) <= 1, JSON.stringify({ markerBox, expectedIconSize }));
+  assert.ok(Math.abs(markerBox.height - expectedIconSize) <= 1, JSON.stringify({ markerBox, expectedIconSize }));
+  assert.equal(
+    await markers.first().evaluate((node) => getComputedStyle(node).backgroundColor),
+    'rgb(255, 212, 59)',
+  );
+
+  // Hover shows the full multi-line note in a tooltip, and leaving hides it again.
+  await markers.first().hover();
+  await page.waitForSelector('.comment-tooltip:not([hidden])');
+  const tooltip = page.locator('.comment-tooltip');
+  assert.equal(await tooltip.innerText(), originalText);
+  const tooltipBox = await tooltip.boundingBox();
+  assert.ok(
+    tooltipBox.x >= 0 && tooltipBox.y >= 0 && tooltipBox.x + tooltipBox.width <= 1280 && tooltipBox.y + tooltipBox.height <= 860,
+    JSON.stringify(tooltipBox),
+  );
+  await page.mouse.move(pageBox.x + 6, pageBox.y + 6);
+  await page.waitForFunction(() => document.querySelector('.comment-tooltip')?.hidden === true);
+
+  // Browse mode: left-drag moves the comment icon, double-click edits its content.
+  await page.click('[data-editor-control="tool-select"]');
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'select');
+  const beforeDrag = await page.evaluate(() => window.__host.edits[0]);
+  const markerBefore = await markers.first().boundingBox();
+  await page.mouse.move(markerBefore.x + markerBefore.width / 2, markerBefore.y + markerBefore.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(
+    markerBefore.x + markerBefore.width / 2 + 64,
+    markerBefore.y + markerBefore.height / 2 + 36,
+    { steps: 8 },
+  );
+  await page.mouse.up();
+  await page.waitForFunction(
+    (original) => Math.abs(window.__host.edits[0].x - original.x) > 1 || Math.abs(window.__host.edits[0].y - original.y) > 1,
+    beforeDrag,
+  );
+  const dragged = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(dragged.id, comment.id);
+  assert.equal(dragged.text, originalText);
+  assert.ok(dragged.x > beforeDrag.x + 20, JSON.stringify({ beforeDrag, dragged }));
+  assert.ok(dragged.y < beforeDrag.y - 10, JSON.stringify({ beforeDrag, dragged }));
+  const markerAfter = await markers.first().boundingBox();
+  assert.ok(markerAfter.x > markerBefore.x + 25, JSON.stringify({ markerBefore, markerAfter }));
+  assert.ok(markerAfter.y > markerBefore.y + 15, JSON.stringify({ markerBefore, markerAfter }));
+  assert.equal(await page.locator('.text-composer').count(), 0);
 
   await page.click('[data-editor-control="undo"]');
-  await page.waitForFunction(() => window.__host.edits.length === 0);
-  assert.equal(await page.locator('.editLayer').count(), 0);
+  await page.waitForFunction(
+    (original) => {
+      const edit = window.__host.edits[0];
+      return edit && Math.abs(edit.x - original.x) < 0.05 && Math.abs(edit.y - original.y) < 0.05;
+    },
+    beforeDrag,
+  );
   await page.click('[data-editor-control="redo"]');
-  await page.waitForFunction(() => window.__host.edits.length === 1);
-  assert.equal(await page.locator('.edit-replace-text').innerText(), 'Honhsi 新版标题');
+  await page.waitForFunction(
+    (target) => window.__host.edits[0] && Math.abs(window.__host.edits[0].x - target.x) < 0.05,
+    dragged,
+  );
 
-  // Original link text sits under a link hotspot: the replace tool must reach the text span.
-  const linkText = spanFor('Open project website');
-  await linkText.click();
-  await page.waitForSelector('.text-composer-replace');
-  assert.equal(await page.locator('.text-composer-input').inputValue(), 'Open project website');
-  await page.locator('.text-composer-input').fill('Open the new website');
+  await markers.first().dblclick();
+  await page.waitForSelector('.text-composer-comment');
+  const editStacking = await page.evaluate(() => {
+    const commentLayer = document.querySelector('.commentLayer');
+    const composer = document.querySelector('.text-composer-comment');
+    return {
+      commentLayer: Number(commentLayer ? getComputedStyle(commentLayer).zIndex : Number.NaN),
+      composer: Number(composer ? getComputedStyle(composer).zIndex : Number.NaN),
+    };
+  });
+  assert.ok(editStacking.commentLayer > editStacking.composer, JSON.stringify(editStacking));
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'comment');
+  assert.equal(await page.locator('.editor-tool[aria-pressed="true"]').getAttribute('data-editor-tool'), 'comment');
+  assert.equal(await page.locator('[data-editor-action="color"][data-editor-palette="comment"]').count(), 4);
+  const editInput = page.locator('.text-composer-comment .text-composer-input');
+  assert.equal(await editInput.inputValue(), originalText);
+  assert.equal(await editInput.getAttribute('aria-label'), '编辑批注');
+  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), '保存修改');
+  assert.equal(
+    await editInput.evaluate((node) => node === document.activeElement),
+    true,
+  );
+  const updatedText = '更新后的批注\nUpdate note with 한국어';
+  await editInput.fill(updatedText);
+  await page.click('.text-composer-add');
+  await page.waitForFunction((expected) => window.__host.edits[0]?.text === expected, updatedText);
+  assert.equal(await page.getAttribute('#app', 'data-editor-tool'), 'select');
+  assert.equal(await page.locator('.editor-tool[aria-pressed="true"]').getAttribute('data-editor-tool'), 'select');
+  assert.equal(await page.evaluate(() => window.__host.edits.length), 1);
+  const updated = await page.evaluate(() => window.__host.edits[0]);
+  assert.equal(updated.id, comment.id);
+  assert.equal(updated.x, dragged.x);
+  assert.equal(updated.y, dragged.y);
+  assert.equal(updated.color, comment.color);
+  assert.equal(updated.text, updatedText);
+  assert.equal(await markers.count(), 1);
+
+  await markers.first().hover();
+  await page.waitForSelector('.comment-tooltip:not([hidden])');
+  assert.equal(await page.locator('.comment-tooltip').innerText(), updatedText);
+  await page.mouse.move(pageBox.x + 6, pageBox.y + 6);
+  await page.waitForFunction(() => document.querySelector('.comment-tooltip')?.hidden === true);
+
+  // A second comment can use another color.
+  await page.click('[data-editor-control="tool-comment"]');
+  await page.click('[data-editor-action="color"][data-editor-palette="comment"][data-editor-value="blue"]');
+  await page.mouse.click(pageBox.x + 320, pageBox.y + 470);
+  await page.waitForSelector('.text-composer-comment');
+  await page.locator('.text-composer-input').fill('Second review note');
   await page.locator('.text-composer-input').press('Control+Enter');
   await page.waitForFunction(() => window.__host.edits.length === 2);
   const second = await page.evaluate(() => window.__host.edits[1]);
-  assert.equal(second.type, 'replace-text');
-  assert.equal(second.text, 'Open the new website');
+  assert.equal(second.type, 'comment');
   assert.equal(second.color, 'blue');
-  assert.ok(Math.abs(second.fontSize - 15) < 0.05, JSON.stringify(second));
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-cover').count(), 2);
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-text').count(), 2);
-
-  // Escape discards a pending replacement without changing the draft list.
-  const email = spanFor('Email the reader team');
-  await email.click();
-  await page.waitForSelector('.text-composer-replace');
-  assert.equal((await page.locator('.text-composer-add').innerText()).trim(), '替换文字');
-  await page.locator('.text-composer-input').fill('This change is cancelled');
-  await page.locator('.text-composer-input').press('Escape');
-  await page.waitForFunction(() => !document.querySelector('.text-composer'));
-  assert.equal(await page.evaluate(() => window.__host.edits.length), 2);
-
-  // Clearing the composer text deletes the original text instead of inserting anything.
-  const lastLine = spanFor('Go to last page');
-  await lastLine.click();
-  await page.waitForSelector('.text-composer-replace');
-  await page.locator('.text-composer-input').fill('');
-  await page.locator('.text-composer-input').press('Control+Enter');
-  await page.waitForFunction(() => window.__host.edits.length === 3);
-  const deletion = await page.evaluate(() => window.__host.edits[2]);
-  assert.equal(deletion.type, 'replace-text');
-  assert.equal(deletion.text, '');
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-cover').count(), 3);
-  assert.equal(await page.locator('.pdf-page[data-page="1"] .editLayer .edit-replace-text').count(), 2);
-  assert.ok((await page.locator('.editor-edit').last().innerText()).includes('清空文字'));
-
-  await page.mouse.click(pageBox.x + 520, pageBox.y + 600);
-  await page.waitForFunction(() =>
-    document.querySelector('.toast-message')?.textContent?.includes('请点击页面上已有的文字进行修改。'),
+  assert.equal(second.text, 'Second review note');
+  assert.equal(await markers.count(), 2);
+  assert.equal(
+    await markers.nth(1).evaluate((node) => getComputedStyle(node).backgroundColor),
+    'rgb(25, 113, 194)',
   );
-  assert.equal(await page.evaluate(() => window.__host.edits.length), 3);
+
+  // Saving and reopening keeps both icon records and markers.
+  await page.click('[data-editor-control="save"]');
+  await page.waitForFunction(() => window.__host.saveRequests === 1);
+  await page.waitForFunction(() => window.__host.savedEdits.length === 2);
+  assert.deepEqual(
+    await page.evaluate(() => window.__host.savedEdits.map((edit) => edit.type)),
+    ['comment', 'comment'],
+  );
+  await page.reload();
+  await waitForReady(page, 1);
+  await page.click('#tab-edit');
+  await page.waitForFunction(() => window.__host.edits.length === 2);
+  await page.waitForFunction(() => document.querySelectorAll('.editor-edit').length === 2);
+  await page.waitForFunction(() => document.querySelectorAll('.edit-comment-marker').length === 2);
+  const reloadedMarkers = page.locator('.editLayer .edit-comment-marker');
+  assert.equal(await reloadedMarkers.count(), 2);
+  await reloadedMarkers.first().hover();
+  await page.waitForSelector('.comment-tooltip:not([hidden])');
+  assert.equal(await page.locator('.comment-tooltip').innerText(), updatedText);
+
+  // Deleting a saved comment removes its marker and record.
+  await page.mouse.move(pageBox.x + 6, pageBox.y + 6);
+  await page.waitForFunction(() => document.querySelector('.comment-tooltip')?.hidden === true);
+  await page.locator('.editor-edit-delete').first().click();
+  await page.waitForFunction(() => window.__host.edits.length === 1);
+  assert.equal(await page.locator('.editor-edit').count(), 1);
+  assert.equal(await reloadedMarkers.count(), 1);
+  await reloadedMarkers.first().hover();
+  await page.waitForSelector('.comment-tooltip:not([hidden])');
+  assert.equal(await page.locator('.comment-tooltip').innerText(), 'Second review note');
   assert.deepEqual(errors, []);
   await context.close();
 });

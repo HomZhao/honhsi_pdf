@@ -142,8 +142,8 @@
     messages: [],
     opened: 0,
     links: [],
-    edits: [],
-    savedEdits: [],
+    edits: Array.isArray(saved.edits) ? JSON.parse(JSON.stringify(saved.edits)) : [],
+    savedEdits: Array.isArray(saved.edits) ? JSON.parse(JSON.stringify(saved.edits)) : [],
     saveRequests: 0,
     respondDelay: 10,
     settings: {
@@ -178,6 +178,7 @@
           language: host.settings.language,
           languageMode: host.settings.languageMode,
           generatedOutline: host.generatedOutline,
+          edits: host.savedEdits,
         }),
       );
     },
@@ -236,6 +237,8 @@
             resources,
             bookmarks: host.bookmarks.map((bookmark) => ({ ...bookmark })),
             generatedOutline: host.generatedOutline ? JSON.parse(JSON.stringify(host.generatedOutline)) : null,
+            edits: JSON.parse(JSON.stringify(host.edits)),
+            systemFonts: ['Microsoft YaHei', 'SimSun', 'Arial', 'Times New Roman', 'Courier New'],
             view: { ...host.view },
             settings: { ...host.settings },
           },
@@ -330,7 +333,7 @@
       case 'requestSave':
         host.saveRequests += 1;
         host.savedEdits = JSON.parse(JSON.stringify(host.edits));
-        host.edits = [];
+        host.persist();
         reply({ type: 'editsSaved' }, 12);
         break;
       default:

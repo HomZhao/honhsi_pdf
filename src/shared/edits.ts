@@ -3,7 +3,7 @@
  * Pure data, palettes and validation only: safe to import from the webview, host and tests.
  */
 
-export type EditorTool = 'select' | 'highlight' | 'ink' | 'text' | 'replace';
+export type EditorTool = 'select' | 'highlight' | 'ink' | 'text' | 'comment';
 
 export const EDIT_COLOR_NAMES = ['yellow', 'green', 'pink', 'red', 'blue', 'black'] as const;
 export type EditColor = (typeof EDIT_COLOR_NAMES)[number];
@@ -20,15 +20,25 @@ export const EDIT_COLOR_HEX: Record<EditColor, string> = {
 export const HIGHLIGHT_COLORS: readonly EditColor[] = ['yellow', 'green', 'pink'];
 export const INK_COLORS: readonly EditColor[] = ['red', 'blue', 'black'];
 export const TEXT_COLORS: readonly EditColor[] = ['black', 'red', 'blue'];
+export const COMMENT_COLORS: readonly EditColor[] = ['yellow', 'green', 'pink', 'blue'];
 
 export const INK_WIDTHS = [1.5, 3, 6] as const;
-export const TEXT_FONT_SIZES = [12, 16, 20, 24] as const;
+export const TEXT_FONT_SIZE_MIN = 1;
+export const TEXT_FONT_SIZE_MAX = 100;
+/** Sentinel for the bundled Noto Sans SC / KR fallback fonts. */
+export const DEFAULT_TEXT_FONT_FAMILY = 'builtin';
+export const MAX_TEXT_FONT_FAMILY_LENGTH = 80;
 export const DEFAULT_INK_WIDTH = 3;
 export const DEFAULT_TEXT_FONT_SIZE = 16;
 
 export const DEFAULT_HIGHLIGHT_COLOR: EditColor = 'yellow';
 export const DEFAULT_INK_COLOR: EditColor = 'red';
 export const DEFAULT_TEXT_COLOR: EditColor = 'black';
+export const DEFAULT_COMMENT_COLOR: EditColor = 'yellow';
+export const DEFAULT_COMMENT_FONT_SIZE = 12;
+export const COMMENT_PADDING = 6;
+/** Size of the visible comment marker written into the page, in PDF points. */
+export const COMMENT_ICON_SIZE = 14;
 
 /** Opacity used when a highlight rectangle is painted into the PDF. */
 export const HIGHLIGHT_OPACITY = 0.34;
@@ -40,19 +50,24 @@ export const EDIT_TEXT_BASELINE_RATIO = 1.186;
 export const MAX_PDF_EDITS = 500;
 export const MAX_EDIT_TEXT_LENGTH = 4000;
 export const MAX_INK_POINTS = 4000;
+export const MAX_HIGHLIGHT_RECTS = 1000;
 export const MAX_PDF_COORDINATE = 1_000_000;
 export const MAX_EDIT_PAGE = 1_000_000;
+
+export interface HighlightRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 export interface HighlightEdit {
   id: string;
   type: 'highlight';
   /** 1-based page number. */
   page: number;
-  /** Bottom-left corner and size in PDF user-space points. */
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+  /** One or more text-selection rectangles in PDF user-space points. */
+  rects: HighlightRect[];
   color: EditColor;
 }
 
@@ -77,33 +92,26 @@ export interface TextEdit {
   /** Maximum line width in PDF points. */
   width: number;
   fontSize: number;
+  /** System font family name, or the bundled fallback sentinel. */
+  fontFamily: string;
   color: EditColor;
   text: string;
 }
 
-/**
- * Replaces an original text item found in the page text layer. `rect*` describes the
- * original glyph box in PDF user space (bottom-left origin); `x`, `baselineY`, `width`
- * and `fontSize` describe where the replacement text is laid out.
- */
-export interface ReplaceTextEdit {
+/** A sticky comment card anchored at its top-left corner in PDF user space. */
+export interface CommentEdit {
   id: string;
-  type: 'replace-text';
+  type: 'comment';
   page: number;
   x: number;
-  baselineY: number;
+  y: number;
   width: number;
   fontSize: number;
   color: EditColor;
-  /** Replacement text. An empty string deletes the original text without inserting new text. */
   text: string;
-  rectX: number;
-  rectY: number;
-  rectWidth: number;
-  rectHeight: number;
 }
 
-export type PdfEdit = HighlightEdit | InkEdit | TextEdit | ReplaceTextEdit;
+export type PdfEdit = HighlightEdit | InkEdit | TextEdit | CommentEdit;
 
 export interface EditPaletteChoices {
   highlight: EditColor;
@@ -144,21 +152,36 @@ function sanitizeEdit(raw: unknown, seenIds: Set<string>): PdfEdit | null {
   const page = raw.page;
   switch (raw.type) {
     case 'highlight': {
-      const { x, y, width, height, color } = raw;
+      const { rects, color } = raw;
       if (
-        !isCoordinate(x) ||
-        !isCoordinate(y) ||
-        !isCoordinate(width) ||
-        !isCoordinate(height) ||
-        width < 0.25 ||
-        height < 0.25 ||
+        !Array.isArray(rects) ||
+        rects.length < 1 ||
+        rects.length > MAX_HIGHLIGHT_RECTS ||
         !isEditColor(color) ||
         !HIGHLIGHT_COLORS.includes(color)
       ) {
         return null;
       }
+      const cleanRects: HighlightRect[] = [];
+      for (const rect of rects) {
+        if (!isRecord(rect)) {
+          return null;
+        }
+        const { x, y, width, height } = rect;
+        if (
+          !isCoordinate(x) ||
+          !isCoordinate(y) ||
+          !isCoordinate(width) ||
+          !isCoordinate(height) ||
+          width < 0.25 ||
+          height < 0.25
+        ) {
+          return null;
+        }
+        cleanRects.push({ x, y, width, height });
+      }
       seenIds.add(id);
-      return { id, type: 'highlight', page, x, y, width, height, color };
+      return { id, type: 'highlight', page, rects: cleanRects, color };
     }
     case 'ink': {
       const { points, color, width } = raw;
@@ -186,6 +209,7 @@ function sanitizeEdit(raw: unknown, seenIds: Set<string>): PdfEdit | null {
     }
     case 'text': {
       const { x, y, width, fontSize, color, text } = raw;
+      const fontFamily = raw.fontFamily === undefined ? DEFAULT_TEXT_FONT_FAMILY : raw.fontFamily;
       if (
         !isCoordinate(x) ||
         !isCoordinate(y) ||
@@ -193,8 +217,12 @@ function sanitizeEdit(raw: unknown, seenIds: Set<string>): PdfEdit | null {
         width < 8 ||
         width > 10_000 ||
         !isFiniteNumber(fontSize) ||
-        fontSize < 6 ||
-        fontSize > 144 ||
+        fontSize < TEXT_FONT_SIZE_MIN ||
+        fontSize > TEXT_FONT_SIZE_MAX ||
+        typeof fontFamily !== 'string' ||
+        fontFamily.length === 0 ||
+        fontFamily.length > MAX_TEXT_FONT_FAMILY_LENGTH ||
+        /[\u0000-\u001f]/.test(fontFamily) ||
         !isEditColor(color) ||
         !TEXT_COLORS.includes(color) ||
         typeof text !== 'string' ||
@@ -208,49 +236,39 @@ function sanitizeEdit(raw: unknown, seenIds: Set<string>): PdfEdit | null {
         return null;
       }
       seenIds.add(id);
-      return { id, type: 'text', page, x, y, width, fontSize, color, text: normalized };
+      return { id, type: 'text', page, x, y, width, fontSize, fontFamily, color, text: normalized };
     }
-    case 'replace-text': {
-      const { x, baselineY, width, fontSize, color, text, rectX, rectY, rectWidth, rectHeight } = raw;
+    case 'comment': {
+      const { x, y, width, fontSize, color, text } = raw;
       if (
         !isCoordinate(x) ||
-        !isCoordinate(baselineY) ||
+        !isCoordinate(y) ||
         !isFiniteNumber(width) ||
-        width < 8 ||
-        width > 10_000 ||
+        width < 24 ||
+        width > 2000 ||
         !isFiniteNumber(fontSize) ||
-        fontSize < 3 ||
-        fontSize > 400 ||
+        fontSize < 6 ||
+        fontSize > 72 ||
         !isEditColor(color) ||
-        !TEXT_COLORS.includes(color) ||
+        !COMMENT_COLORS.includes(color) ||
         typeof text !== 'string' ||
+        text.length === 0 ||
         text.length > MAX_EDIT_TEXT_LENGTH ||
-        !isCoordinate(rectX) ||
-        !isCoordinate(rectY) ||
-        !isFiniteNumber(rectWidth) ||
-        rectWidth <= 0 ||
-        rectWidth > 10_000 ||
-        !isFiniteNumber(rectHeight) ||
-        rectHeight <= 0 ||
-        rectHeight > 10_000
+        text.trim().length === 0
       ) {
         return null;
       }
       seenIds.add(id);
       return {
         id,
-        type: 'replace-text',
+        type: 'comment',
         page,
         x,
-        baselineY,
+        y,
         width,
         fontSize,
         color,
         text: text.replace(/\r\n?/g, '\n'),
-        rectX,
-        rectY,
-        rectWidth,
-        rectHeight,
       };
     }
     default:
@@ -284,8 +302,51 @@ export function clonePdfEdits(edits: readonly PdfEdit[]): PdfEdit[] {
     if (edit.type === 'ink') {
       return { ...edit, points: edit.points.map((point) => [point[0], point[1]] as [number, number]) };
     }
+    if (edit.type === 'highlight') {
+      return { ...edit, rects: edit.rects.map((rect) => ({ ...rect })) };
+    }
     return { ...edit };
   });
+}
+
+function subtractHighlightBlocker(piece: HighlightRect, blocker: HighlightRect): HighlightRect[] {
+  const left = Math.max(piece.x, blocker.x);
+  const right = Math.min(piece.x + piece.width, blocker.x + blocker.width);
+  const bottom = Math.max(piece.y, blocker.y);
+  const top = Math.min(piece.y + piece.height, blocker.y + blocker.height);
+  if (right - left <= 0.05 || top - bottom <= 0.05) {
+    return [piece];
+  }
+  const pieces: HighlightRect[] = [];
+  const add = (x: number, y: number, width: number, height: number): void => {
+    if (width >= 0.25 && height >= 0.25) {
+      pieces.push({ x, y, width, height });
+    }
+  };
+  add(piece.x, piece.y, piece.width, bottom - piece.y);
+  add(piece.x, top, piece.width, piece.y + piece.height - top);
+  add(piece.x, bottom, left - piece.x, top - bottom);
+  add(right, bottom, piece.x + piece.width - right, top - bottom);
+  return pieces;
+}
+
+/** Removes areas already covered by existing highlight rectangles from new selection rects. */
+export function subtractHighlightRects(
+  rects: readonly HighlightRect[],
+  existing: readonly HighlightRect[],
+): HighlightRect[] {
+  let remaining = rects.map((rect) => ({ ...rect }));
+  for (const blocker of existing) {
+    const next: HighlightRect[] = [];
+    for (const piece of remaining) {
+      next.push(...subtractHighlightBlocker(piece, blocker));
+    }
+    remaining = next;
+    if (remaining.length === 0) {
+      break;
+    }
+  }
+  return remaining;
 }
 
 export function isEditColorName(value: unknown): value is EditColor {
@@ -298,7 +359,7 @@ export function isEditorTool(value: unknown): value is EditorTool {
     value === 'highlight' ||
     value === 'ink' ||
     value === 'text' ||
-    value === 'replace'
+    value === 'comment'
   );
 }
 

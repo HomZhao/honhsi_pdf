@@ -57,8 +57,8 @@ const ICONS = {
     '<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5 5.5 5.5 0 0 0 9.5 20H13"/>',
   save:
     '<path d="M5 3h11l3 3v15H5V3Z"/><path d="M8 3v6h8V3M8 21v-7h8v7"/>',
-  replaceText:
-    '<path d="M4 6h12M4 11h8M4 16h9"/><path d="m15 15 3.5 3.5L15 22"/><path d="M18.5 18.5H21v5"/>',
+  comment:
+    '<path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-7l-4 3v-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M7.5 9h9M7.5 13h6"/>',
 } as const;
 
 export type IconName = keyof typeof ICONS;
